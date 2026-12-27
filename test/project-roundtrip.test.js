@@ -303,3 +303,77 @@ test('export warnings catch units orphaned by a deleted level', () => {
   app.levels = [];
   assert.ok(app.exportWarnings().some(w => w.includes('no longer exists')));
 });
+
+test('reloading on a different viewport aligns overlays to the refitted floor plan without drifting WGS84', () => {
+  const srcApp = populate(makeApp());
+  srcApp.canvas.backgroundImage = { left: 420, top: 365, scaleX: 0.4 };
+  const saved = collect(srcApp);
+  assert.deepEqual(JSON.parse(JSON.stringify(saved.backgroundTransform)), { left: 420, top: 365, scale: 0.4 });
+
+  // Simulate opening on a larger monitor where refitBackground() centers at (800, 500) with scale 0.6 (1.5x).
+  const dstApp = makeApp();
+  dstApp.canvas.backgroundImage = { left: 800, top: 500, scaleX: 0.6 };
+  dstApp.geo = new Georeference(saved.georeference);
+  const bgMap = { from: saved.backgroundTransform, to: dstApp.getBackgroundTransform() };
+  dstApp.remapGeoreference(bgMap.from, bgMap.to);
+  dstApp.levels = saved.levels.map(l => ({ ...l }));
+  dstApp.restoreCollection(saved.units, 'unit', dstApp.units, bgMap);
+  dstApp.restoreCollection(saved.amenities, 'amenity', dstApp.amenities, bgMap);
+  dstApp.restoreCollection(saved.fixtures, 'fixture', dstApp.fixtures, bgMap);
+  dstApp.restoreCollection(saved.openings, 'opening', dstApp.openings, bgMap);
+
+  // Rect left was 420 (bg center) -> should move to 800 (new bg center); width 80 -> 120 (1.5x).
+  const rect = dstApp.units[1].fabricObject;
+  assert.ok(Math.abs(rect.left - 800) < 1e-6);
+  assert.ok(Math.abs(rect.width - 120) < 1e-6);
+
+  // Geographic coordinates must remain invariant despite the 1.5x canvas scale change.
+  const reExported = collect(dstApp);
+  reExported.units.forEach((u, idx) => {
+    u.coordinates[0].forEach((pos, i) => {
+      assert.ok(Math.abs(pos[0] - saved.units[idx].coordinates[0][i][0]) < 1e-6);
+      assert.ok(Math.abs(pos[1] - saved.units[idx].coordinates[0][i][1]) < 1e-6);
+    });
+  });
+});
+
+test('resizing the canvas keeps drawn overlays and georeference aligned to the floor plan', () => {
+  const app = populate(makeApp());
+  app.canvas.width = 800;
+  app.canvas.height = 600;
+  const bg = {
+    width: 1000,
+    height: 1000,
+    left: 400,
+    top: 300,
+    scaleX: 0.54,
+    scaleY: 0.54,
+    scale(s) { this.scaleX = s; this.scaleY = s; },
+    set(v) { Object.assign(this, v); }
+  };
+  app.canvas.backgroundImage = bg;
+  const before = collect(app);
+
+  // Double canvas dimensions and refit background with object syncing (as window resize does).
+  app.canvas.width = 1600;
+  app.canvas.height = 1200;
+  app.refitBackground(true);
+
+  assert.ok(Math.abs(bg.left - 800) < 1e-6);
+  assert.ok(Math.abs(bg.top - 600) < 1e-6);
+  assert.ok(Math.abs(bg.scaleX - 1.08) < 1e-6);
+
+  // Unit rect (left=420, top=120) was +20px right of old center (400) -> +40px right of new center (800).
+  const rect = app.units[1].fabricObject;
+  assert.ok(Math.abs(rect.left - 840) < 1e-6);
+  assert.ok(Math.abs(rect.scaleX - 2) < 1e-6);
+
+  // Exported WGS84 coordinates stay unchanged after resize.
+  const after = collect(app);
+  after.units.forEach((u, idx) => {
+    u.coordinates[0].forEach((pos, i) => {
+      assert.ok(Math.abs(pos[0] - before.units[idx].coordinates[0][i][0]) < 1e-6);
+      assert.ok(Math.abs(pos[1] - before.units[idx].coordinates[0][i][1]) < 1e-6);
+    });
+  });
+});

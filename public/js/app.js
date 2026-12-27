@@ -122,7 +122,7 @@ class IMDFBuilder {
                 width: container.clientWidth,
                 height: container.clientHeight
             });
-            this.refitBackground();
+            this.refitBackground(true);
             this.buildSnapCanvas();
             this.canvas.renderAll();
         });
@@ -1187,9 +1187,102 @@ class IMDFBuilder {
         return tmpCanvas.toDataURL('image/png');
     }
 
-    refitBackground() {
+    getBackgroundTransform() {
+        const bg = this.canvas && this.canvas.backgroundImage;
+        if (!bg) return null;
+        const scale = bg.scaleX || 1;
+        if (!isFinite(scale) || scale <= 0) return null;
+        return {
+            left: bg.left,
+            top: bg.top,
+            scale
+        };
+    }
+
+    remapCanvasState(state, fromBg, toBg) {
+        if (!state || !fromBg || !toBg || !fromBg.scale || !toBg.scale) return state;
+        const ratio = toBg.scale / fromBg.scale;
+        const mapX = (x) => toBg.left + (x - fromBg.left) * ratio;
+        const mapY = (y) => toBg.top + (y - fromBg.top) * ratio;
+
+        const out = { ...state };
+        if (typeof out.left === 'number') out.left = mapX(out.left);
+        if (typeof out.top === 'number') out.top = mapY(out.top);
+
+        if (out.type === 'polygon' && Array.isArray(out.points)) {
+            out.points = out.points.map(p => ({ x: mapX(p.x), y: mapY(p.y) }));
+            if (out.pathOffset) {
+                out.pathOffset = { x: mapX(out.pathOffset.x), y: mapY(out.pathOffset.y) };
+            }
+        } else if (out.type === 'line') {
+            if (typeof out.x1 === 'number') out.x1 = mapX(out.x1);
+            if (typeof out.y1 === 'number') out.y1 = mapY(out.y1);
+            if (typeof out.x2 === 'number') out.x2 = mapX(out.x2);
+            if (typeof out.y2 === 'number') out.y2 = mapY(out.y2);
+        } else if (out.type === 'circle') {
+            const r = out.radius || 0;
+            const sx = out.scaleX || 1;
+            const sy = out.scaleY || 1;
+            const offX = out.originX === 'center' ? 0 : r * sx;
+            const offY = out.originY === 'center' ? 0 : r * sy;
+            const cx = mapX(state.left + offX);
+            const cy = mapY(state.top + offY);
+            out.left = cx - offX;
+            out.top = cy - offY;
+        } else {
+            if (typeof out.width === 'number') out.width = out.width * ratio;
+            if (typeof out.height === 'number') out.height = out.height * ratio;
+        }
+        return out;
+    }
+
+    remapGeoreference(fromBg, toBg) {
+        if (!this.geo || !fromBg || !toBg || !fromBg.scale || !toBg.scale) return;
+        const ratio = toBg.scale / fromBg.scale;
+        this.geo.anchorX = toBg.left + (this.geo.anchorX - fromBg.left) * ratio;
+        this.geo.anchorY = toBg.top + (this.geo.anchorY - fromBg.top) * ratio;
+        if (this.geo.metresPerPixel) {
+            this.geo.metresPerPixel = this.geo.metresPerPixel / ratio;
+        }
+    }
+
+    transformCanvasItems(fromBg, toBg) {
+        if (!fromBg || !toBg || !fromBg.scale || !toBg.scale) return;
+        const same = Math.abs(fromBg.left - toBg.left) < 1e-6 &&
+            Math.abs(fromBg.top - toBg.top) < 1e-6 &&
+            Math.abs(fromBg.scale - toBg.scale) < 1e-9;
+        if (same) return;
+
+        const ratio = toBg.scale / fromBg.scale;
+        const mapX = (x) => toBg.left + (x - fromBg.left) * ratio;
+        const mapY = (y) => toBg.top + (y - fromBg.top) * ratio;
+
+        this.canvas.getObjects().forEach(obj => {
+            if (!obj.imdfData) return;
+            if (obj.type === 'circle') {
+                const c = this.centreCanvasPoint(obj);
+                const dx = mapX(c.x) - c.x;
+                const dy = mapY(c.y) - c.y;
+                obj.set({ left: obj.left + dx, top: obj.top + dy });
+            } else {
+                obj.set({
+                    left: mapX(obj.left),
+                    top: mapY(obj.top),
+                    scaleX: (obj.scaleX || 1) * ratio,
+                    scaleY: (obj.scaleY || 1) * ratio
+                });
+            }
+            if (typeof obj.setCoords === 'function') obj.setCoords();
+        });
+
+        this.remapGeoreference(fromBg, toBg);
+    }
+
+    refitBackground(syncObjects = false) {
         const bg = this.canvas.backgroundImage;
         if (!bg) return;
+
+        const prevBg = syncObjects ? this.getBackgroundTransform() : null;
 
         // Natural dimensions — for a Fabric Image use width/height; for an SVG
         // Group use the original width/height stored on the object.
@@ -1210,6 +1303,10 @@ class IMDFBuilder {
             originX: 'center',
             originY: 'center'
         });
+
+        if (syncObjects && prevBg) {
+            this.transformCanvasItems(prevBg, this.getBackgroundTransform());
+        }
     }
 
     async loadSvgToCanvas(svgUrl) {
@@ -1320,6 +1417,7 @@ class IMDFBuilder {
                 coordinates: this.getLineCoordinates(o.fabricObject)
             })),
             floorplanImage: this.floorplanImage,
+            backgroundTransform: this.getBackgroundTransform(),
             createdAt: new Date().toISOString()
         };
     }
@@ -1478,9 +1576,12 @@ class IMDFBuilder {
         return new fabric.Line([x1, y1, x2, y2], style);
     }
 
-    restoreCollection(items, kind, target) {
+    restoreCollection(items, kind, target, bgMap) {
         (items || []).forEach(item => {
-            const obj = this.rebuildFabricObject(item, kind);
+            const mappedItem = (bgMap && item.canvas)
+                ? { ...item, canvas: this.remapCanvasState(item.canvas, bgMap.from, bgMap.to) }
+                : item;
+            const obj = this.rebuildFabricObject(mappedItem, kind);
             const record = { ...item, type: kind, fabricObject: obj };
             delete record.canvas;
             obj.imdfData = record;
@@ -1529,14 +1630,30 @@ class IMDFBuilder {
             this.applyGeoToInputs();
             this.applyAddress(data.address);
 
-            // Floor plan
-            this.floorplanImage = data.floorplanImage || null;
+            // Floor plan — load before restoring items so we can align saved
+            // canvas coordinates to this viewport's fitted background image.
+            const firstLevelPlan = data.levels && data.levels[0] && data.levels[0].floorplan;
+            this.floorplanImage = data.floorplanImage || (firstLevelPlan && firstLevelPlan.path) || null;
+            this.activePlan = null;
             if (this.floorplanImage) {
+                const initialPage = (firstLevelPlan && firstLevelPlan.path === this.floorplanImage)
+                    ? (firstLevelPlan.page || 1)
+                    : 1;
                 try {
-                    await this.loadFloorplanToCanvas(this.floorplanImage);
+                    await this.loadFloorplanToCanvas(this.floorplanImage, initialPage);
+                    this.activePlan = { path: this.floorplanImage, page: initialPage };
                 } catch (err) {
                     this.showToast('Floor plan could not be reloaded: ' + err.message, 'error');
                 }
+            }
+
+            const currentBg = this.getBackgroundTransform();
+            const bgMap = (data.backgroundTransform && currentBg)
+                ? { from: data.backgroundTransform, to: currentBg }
+                : null;
+            if (bgMap) {
+                this.remapGeoreference(bgMap.from, bgMap.to);
+                this.applyGeoToInputs();
             }
 
             // Levels
@@ -1545,10 +1662,10 @@ class IMDFBuilder {
             // Items — order matters only for the counts, but all four types must
             // be restored. The old code dropped fixtures and openings entirely
             // and rebuilt every unit as a 100x100 box at (100, 100).
-            this.restoreCollection(data.units, 'unit', this.units);
-            this.restoreCollection(data.amenities, 'amenity', this.amenities);
-            this.restoreCollection(data.fixtures, 'fixture', this.fixtures);
-            this.restoreCollection(data.openings, 'opening', this.openings);
+            this.restoreCollection(data.units, 'unit', this.units, bgMap);
+            this.restoreCollection(data.amenities, 'amenity', this.amenities, bgMap);
+            this.restoreCollection(data.fixtures, 'fixture', this.fixtures, bgMap);
+            this.restoreCollection(data.openings, 'opening', this.openings, bgMap);
 
             this.renderLevelsList();
             if (this.levels.length > 0) {
