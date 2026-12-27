@@ -53,7 +53,13 @@ class Rect extends FabricObject {
 
 class Circle extends FabricObject {
   constructor(options) { super(options); this.type = 'circle'; }
-  getCenterPoint() { return { x: this.left, y: this.top }; }
+  getCenterPoint() {
+    if (this.originX === 'center' || this.originX === undefined) {
+      return { x: this.left, y: this.top };
+    }
+    const r = (this.radius || 0) * (this.scaleX || 1);
+    return { x: this.left + r, y: this.top + r };
+  }
 }
 
 class Line extends FabricObject {
@@ -84,14 +90,20 @@ const fabric = {
 // A canvas stub that only tracks the object list.
 function makeCanvas() {
   const objects = [];
+  let vpt = [1, 0, 0, 1, 0, 0];
   return {
     width: 800,
     height: 600,
+    get viewportTransform() { return vpt; },
+    set viewportTransform(next) { vpt = next; },
+    setViewportTransform(next) { vpt = next.slice(); },
     add(o) { objects.push(o); },
     remove(o) { const i = objects.indexOf(o); if (i >= 0) objects.splice(i, 1); },
     getObjects() { return objects.slice(); },
-    getZoom() { return 1; },
+    getZoom() { return vpt[0] || 1; },
+    setZoom(z) { vpt[0] = z; vpt[3] = z; },
     renderAll() {},
+    requestRenderAll() {},
     clear() { objects.length = 0; },
     discardActiveObject() {}
   };

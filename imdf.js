@@ -467,8 +467,159 @@ function generateIMDFFiles(projectData) {
   };
 }
 
+function unwrapLabel(labelObj, lang = 'en') {
+  if (!labelObj) return '';
+  if (typeof labelObj === 'string') return labelObj;
+  if (typeof labelObj === 'object') {
+    return labelObj[lang] || labelObj.en || Object.values(labelObj)[0] || '';
+  }
+  return '';
+}
+
+// Reconstruct Schema v3 IMDF-canonical projectData from a map of parsed IMDF
+// JSON/GeoJSON files (e.g. extracted from a 16-file IMDF .zip archive).
+function parseIMDFFiles(filesMap) {
+  const getFeatures = (name) => {
+    const fc = filesMap && filesMap[name];
+    return fc && Array.isArray(fc.features) ? fc.features : [];
+  };
+  const manifest = (filesMap && filesMap['manifest.json']) || {};
+  const lang = manifest.language || 'en';
+
+  const venueFeat = getFeatures('venue.geojson')[0] || null;
+  const buildingFeat = getFeatures('building.geojson')[0] || null;
+  const addressFeat = getFeatures('address.geojson')[0] || null;
+  const levelFeats = getFeatures('level.geojson')
+    .slice()
+    .sort((a, b) => ((a.properties?.ordinal ?? 0) - (b.properties?.ordinal ?? 0)));
+  const unitFeats = getFeatures('unit.geojson');
+  const amenityFeats = getFeatures('amenity.geojson');
+  const fixtureFeats = getFeatures('fixture.geojson');
+  const openingFeats = getFeatures('opening.geojson');
+
+  // Determine anchor WGS84 from venue display_point or centroid of all positions
+  const allPos = [];
+  for (const f of [...unitFeats, ...fixtureFeats, ...openingFeats, ...levelFeats]) {
+    allPos.push(...positionsOf(f.geometry));
+  }
+  for (const a of amenityFeats) {
+    if (a.geometry && Array.isArray(a.geometry.coordinates)) {
+      allPos.push(a.geometry.coordinates);
+    }
+  }
+
+  let anchorLon = 0;
+  let anchorLat = 0;
+  const vp = venueFeat?.properties?.display_point?.coordinates;
+  if (Array.isArray(vp) && vp.length >= 2 && isFinite(vp[0]) && isFinite(vp[1])) {
+    anchorLon = Number(vp[0]);
+    anchorLat = Number(vp[1]);
+  } else if (allPos.length > 0) {
+    anchorLon = round7(allPos.reduce((s, p) => s + p[0], 0) / allPos.length);
+    anchorLat = round7(allPos.reduce((s, p) => s + p[1], 0) / allPos.length);
+  }
+
+  const venueName = unwrapLabel(venueFeat?.properties?.name, lang) || 'Imported IMDF Venue';
+  const buildingName = unwrapLabel(buildingFeat?.properties?.name, lang) || venueName;
+
+  return {
+    schemaVersion: 3,
+    projectName: venueName,
+    georeference: {
+      lat: anchorLat,
+      lon: anchorLon,
+      anchorX: 550,
+      anchorY: 800,
+      metresPerPixel: 0.01,
+      rotation: 0,
+      calibrated: true
+    },
+    venue: {
+      id: venueFeat?.id || randomUUID(),
+      name: venueName,
+      category: venueFeat?.properties?.category || 'businesscampus',
+      coordinates: [anchorLon, anchorLat]
+    },
+    building: {
+      id: buildingFeat?.id || randomUUID(),
+      name: buildingName,
+      category: buildingFeat?.properties?.category || 'unspecified'
+    },
+    address: addressFeat
+      ? {
+          id: addressFeat.id || randomUUID(),
+          address: addressFeat.properties?.address || null,
+          unit: addressFeat.properties?.unit || null,
+          locality: addressFeat.properties?.locality || null,
+          province: addressFeat.properties?.province || null,
+          country: addressFeat.properties?.country || null,
+          postal_code: addressFeat.properties?.postal_code || null
+        }
+      : null,
+    levels: levelFeats.map((l, idx) => ({
+      id: l.id || randomUUID(),
+      name: unwrapLabel(l.properties?.name, lang) || `Level ${idx}`,
+      ordinal: Number.isFinite(Number(l.properties?.ordinal)) ? Number(l.properties.ordinal) : idx,
+      short_name: unwrapLabel(l.properties?.short_name, lang) || String(l.properties?.ordinal ?? idx),
+      category: l.properties?.category || 'unspecified',
+      outdoor: l.properties?.outdoor === true,
+      floorplan: null
+    })),
+    units: unitFeats
+      .filter((u) => u.geometry && Array.isArray(u.geometry.coordinates))
+      .map((u) => ({
+        id: u.id || randomUUID(),
+        type: 'unit',
+        name: unwrapLabel(u.properties?.name, lang) || 'Unit',
+        category: u.properties?.category || 'room',
+        restriction: u.properties?.restriction || null,
+        accessibility: u.properties?.accessibility || null,
+        exchangeId: u.properties?.exchange_id || '',
+        levelId: u.properties?.level_id || null,
+        coordinates: u.geometry.type === 'MultiPolygon' ? u.geometry.coordinates[0] : u.geometry.coordinates,
+        display_point: u.properties?.display_point || null
+      })),
+    amenities: amenityFeats
+      .filter((a) => a.geometry && Array.isArray(a.geometry.coordinates))
+      .map((a) => ({
+        id: a.id || randomUUID(),
+        type: 'amenity',
+        name: unwrapLabel(a.properties?.name, lang) || 'Amenity',
+        category: a.properties?.category || 'unspecified',
+        unitIds: a.properties?.unit_ids || [],
+        levelId: null,
+        coordinates: a.geometry.coordinates
+      })),
+    fixtures: fixtureFeats
+      .filter((f) => f.geometry && Array.isArray(f.geometry.coordinates))
+      .map((f) => ({
+        id: f.id || randomUUID(),
+        type: 'fixture',
+        name: unwrapLabel(f.properties?.name, lang) || '',
+        category: f.properties?.category || 'wall',
+        levelId: f.properties?.level_id || null,
+        coordinates: f.geometry.coordinates
+      })),
+    openings: openingFeats
+      .filter((o) => o.geometry && Array.isArray(o.geometry.coordinates))
+      .map((o) => ({
+        id: o.id || randomUUID(),
+        type: 'opening',
+        name: unwrapLabel(o.properties?.name, lang) || '',
+        category: o.properties?.category || 'pedestrian',
+        door: o.properties?.door || null,
+        levelId: o.properties?.level_id || null,
+        coordinates: o.geometry.coordinates
+      })),
+    floorplanImage: null,
+    createdAt: manifest.created || new Date().toISOString()
+  };
+}
+
 module.exports = {
   generateIMDFFiles,
+  parseIMDFFiles,
+  unwrapLabel,
   labels,
   polygonGeometry,
   lineGeometry,

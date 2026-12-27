@@ -1,0 +1,138 @@
+{
+  "schemaVersion": 1,
+  "timestamp": "2026-12-27T19:10:02.616Z",
+  "projectId": "two-story-apartment",
+  "collectionId": "concept-4-jamaican-beach-hotel",
+  "api": {
+    "listProjects": {
+      "status": 200,
+      "coldMs": 6.822,
+      "warmMeanMs": 0.515,
+      "warmP50Ms": 0.454,
+      "warmP95Ms": 0.806,
+      "wireBytes": 303,
+      "decodedBytes": 303,
+      "contentEncoding": "identity"
+    },
+    "loadProject": {
+      "status": 200,
+      "coldMs": 0.386,
+      "warmMeanMs": 0.419,
+      "warmP50Ms": 0.358,
+      "warmP95Ms": 0.513,
+      "wireBytes": 21453,
+      "decodedBytes": 21453,
+      "contentEncoding": "identity"
+    },
+    "listCollections": {
+      "status": 200,
+      "coldMs": 1.026,
+      "warmMeanMs": 0.613,
+      "warmP50Ms": 0.58,
+      "warmP95Ms": 0.808,
+      "wireBytes": 589,
+      "decodedBytes": 589,
+      "contentEncoding": "identity"
+    },
+    "loadCollection": {
+      "status": 200,
+      "coldMs": 0.619,
+      "warmMeanMs": 0.251,
+      "warmP50Ms": 0.246,
+      "warmP95Ms": 0.296,
+      "wireBytes": 11871,
+      "decodedBytes": 11871,
+      "contentEncoding": "identity"
+    },
+    "generateImdfZip": {
+      "status": 200,
+      "coldMs": 11.763,
+      "warmMeanMs": 2.703,
+      "warmP50Ms": 2.6,
+      "warmP95Ms": 3.426,
+      "wireBytes": 6945,
+      "decodedBytes": 6945,
+      "contentEncoding": "identity"
+    }
+  },
+  "media": {
+    "cacheControlHeader": "public, max-age=0",
+    "initialGalleryCount": 11,
+    "initialGalleryThumbBytes": 7636174,
+    "uniqueThumbCount": 80,
+    "allCollectionsThumbBytes": 138691494,
+    "sampleLightboxViewBytes": 933281
+  },
+  "browser": {
+    "skipped": false,
+    "initialPageLoadMs": 1042.211,
+    "scriptTransferBytes": 822700,
+    "eagerScripts": [
+      {
+        "url": "/js/geo.js",
+        "bytes": 10361
+      },
+      {
+        "url": "/js/photos.js",
+        "bytes": 30309
+      },
+      {
+        "url": "/js/app.js",
+        "bytes": 88976
+      },
+      {
+        "url": "/lib/fabric.min.js",
+        "bytes": 315938
+      },
+      {
+        "url": "/lib/pdf.min.js",
+        "bytes": 377116
+      }
+    ],
+    "loadProjectMs": 53.1,
+    "switchCollectionMs": 29.9,
+    "snapToEdge200Moves": {
+      "totalMs": 252.3,
+      "meanMs": 1.262,
+      "p50Ms": 0,
+      "p95Ms": 0.1,
+      "maxMs": 150.4,
+      "getImageDataCalls": 200,
+      "over16MsCount": 2
+    },
+    "galleryHover50Cycles": {
+      "totalMs": 19.8,
+      "meanMs": 0.396,
+      "p50Ms": 0.4,
+      "p95Ms": 0.7,
+      "maxMs": 1.1,
+      "canvasAddCount": 100,
+      "syncRenderAllCount": 100
+    },
+    "levelSwitch10Cycles": {
+      "totalMs": 61.2,
+      "meanMs": 6.12,
+      "p50Ms": 2.3,
+      "p95Ms": 28.5,
+      "maxMs": 28.5,
+      "fromUrlCalls": 20,
+      "imageRequests": 7
+    },
+    "viewportResize20Cycles": {
+      "totalMs": 2.4,
+      "meanMs": 0.12,
+      "p50Ms": 0.1,
+      "p95Ms": 0.2,
+      "maxMs": 0.7,
+      "buildSnapCalls": 20
+    },
+    "vmSnap200Moves": {
+      "totalMs": 3.897,
+      "meanMs": 0.019,
+      "p50Ms": 0.014,
+      "p95Ms": 0.043,
+      "maxMs": 0.268,
+      "getImageDataCalls": 107
+    }
+  }
+}

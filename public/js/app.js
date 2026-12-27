@@ -10,9 +10,20 @@ class IMDFBuilder {
         this.amenities = [];
         this.fixtures = [];
         this.openings = [];
+        this.photos = [];
+        this.venueId = this.generateUUID();
+        this.venueName = '';
+        this.venueCategory = 'businesscampus';
+        this.buildingId = this.generateUUID();
+        this.buildingCategory = 'unspecified';
+        this.addressId = null;
+        this.createdAt = null;
         this.selectedObject = null;
         this.projectId = null;
         this.floorplanImage = null;
+        this.photoManager = (typeof PhotoViewpointManager !== 'undefined')
+            ? new PhotoViewpointManager(this)
+            : null;
 
         // Georeferencing — canvas pixels to WGS84 (see public/js/geo.js)
         this.geo = new Georeference({});
@@ -32,11 +43,24 @@ class IMDFBuilder {
         // Polygon vertex editing
         this.vertexHandles = null;  // array of handle circles for selected polygon
 
-        // Edge-snapping state
+        // Edge-snapping state (O(1) precomputed nearest-edge lookup field)
         this.snapEnabled = true;
-        this.snapRadius = 12;       // pixels (canvas coords)
-        this.snapCanvas = null;     // offscreen canvas for pixel sampling
+        this.snapRadius = 12;       // screen pixels
+        this.snapCanvas = null;     // one-time pixel extraction canvas
         this.snapCtx = null;
+        this.snapField = null;      // { width, height, sampleScaleX, sampleScaleY, nearestX, nearestY }
+        this._snapWorker = null;
+        this._snapJobSeq = 0;
+
+        // LRU caches for decoded floorplan assets & PDF documents
+        this.floorplanAssetCache = new Map(); // `${url}#${page}` -> { img, snapField }
+        this.pdfDocCache = new Map();         // pdfUrl -> PDFDocumentProxy
+        this._resizeRaf = 0;
+
+        // Undo / Redo snapshot command stack (max 50 canonical v3 states)
+        this.historyStack = [];
+        this.redoStack = [];
+        this._restoringHistory = false;
 
         this.init();
     }
@@ -46,9 +70,11 @@ class IMDFBuilder {
         this.initCanvas();
         this.attachEventListeners();
         this.initGeoControls();
+        if (this.photoManager) this.photoManager.initUI();
         this.updateCounts();
         this.initTheme();
         this.loadVersion();
+        this.resetHistory();
     }
 
     async loadVersion() {
@@ -96,10 +122,42 @@ class IMDFBuilder {
     }
 
     initPdfJs() {
-        // pdf.js runs its parser in a web worker; point it at the vendored copy.
-        if (window.pdfjsLib) {
-            pdfjsLib.GlobalWorkerOptions.workerSrc = '/lib/pdf.worker.min.js';
+        // pdf.js is lazy-loaded on first .pdf upload/restore via ensurePdfJs()
+        this._pdfJsPromise = null;
+        if (typeof window !== 'undefined' && window.pdfjsLib) {
+            window.pdfjsLib.GlobalWorkerOptions.workerSrc = '/lib/pdf.worker.min.js';
         }
+    }
+
+    async ensurePdfJs() {
+        if (typeof window !== 'undefined' && window.pdfjsLib) {
+            window.pdfjsLib.GlobalWorkerOptions.workerSrc = '/lib/pdf.worker.min.js';
+            return window.pdfjsLib;
+        }
+        if (this._pdfJsPromise) return this._pdfJsPromise;
+        this._pdfJsPromise = new Promise((resolve, reject) => {
+            if (typeof document === 'undefined' || !document.head) {
+                reject(new Error('PDF support unavailable in headless context'));
+                return;
+            }
+            const script = document.createElement('script');
+            script.src = '/lib/pdf.min.js';
+            script.async = true;
+            script.onload = () => {
+                if (window.pdfjsLib) {
+                    window.pdfjsLib.GlobalWorkerOptions.workerSrc = '/lib/pdf.worker.min.js';
+                    resolve(window.pdfjsLib);
+                } else {
+                    reject(new Error('PDF library loaded without pdfjsLib global'));
+                }
+            };
+            script.onerror = () => {
+                this._pdfJsPromise = null;
+                reject(new Error('Failed to load /lib/pdf.min.js'));
+            };
+            document.head.appendChild(script);
+        });
+        return this._pdfJsPromise;
     }
 
     initCanvas() {
@@ -115,16 +173,23 @@ class IMDFBuilder {
             selection: true
         });
 
-        // Handle window resize — update canvas dimensions and refit the background image
+        // Handle window resize — coalesce via requestAnimationFrame and update camera only
         window.addEventListener('resize', () => {
-            const container = canvasElement.parentElement;
-            this.canvas.setDimensions({
-                width: container.clientWidth,
-                height: container.clientHeight
+            if (this._resizeRaf) return;
+            const schedule = typeof requestAnimationFrame === 'function'
+                ? requestAnimationFrame
+                : (fn) => setTimeout(fn, 0);
+            this._resizeRaf = schedule(() => {
+                this._resizeRaf = 0;
+                const container = canvasElement.parentElement;
+                if (!container) return;
+                this.canvas.setDimensions({
+                    width: container.clientWidth,
+                    height: container.clientHeight
+                });
+                this.fitFloorplanViewport();
+                this.requestRender();
             });
-            this.refitBackground();
-            this.buildSnapCanvas();
-            this.canvas.renderAll();
         });
 
         // Canvas event handlers
@@ -211,15 +276,44 @@ class IMDFBuilder {
             const t = e.target;
             if (t && (t.tagName === 'INPUT' || t.tagName === 'TEXTAREA' || t.isContentEditable)) return;
 
-            if (e.key === 'Delete') this.deleteSelected();
+            if ((e.metaKey || e.ctrlKey) && !e.altKey) {
+                const k = e.key.toLowerCase();
+                if (k === 'z') {
+                    e.preventDefault();
+                    if (e.shiftKey) this.redo();
+                    else this.undo();
+                    return;
+                }
+                if (k === 'y') {
+                    e.preventDefault();
+                    this.redo();
+                    return;
+                }
+            }
+
+            if (e.key === 'Delete' || e.key === 'Backspace') this.deleteSelected();
             if (e.key === 'Escape') this.cancelPolygon();
         });
 
-        // When a polygon vertex handle moves, update the polygon points
+        // When a polygon vertex handle or photo cone heading handle moves, update live
         this.canvas.on('object:moving', (e) => {
             const obj = e.target;
-            if (obj && obj._vertexHandle) {
-                this.updatePolygonVertex(obj);
+            if (!obj) return;
+            if (obj._vertexHandle) {
+                this.updatePolygonVertex(obj, !!(e.e && e.e.shiftKey));
+            } else if (obj._photoHeadingHandle && this.photoManager) {
+                this.photoManager.updateHeadingFromHandle(obj);
+            } else if (obj.imdfData && obj.imdfData.type === 'photo' && this.photoManager && this.photoManager.headingHandle) {
+                this.photoManager.showHeadingHandle(obj.imdfData);
+            }
+        });
+
+        this.canvas.on('object:modified', () => {
+            if (!this._restoringHistory) {
+                this.pushHistory('transform');
+                if (this.selectedObject && this.selectedObject.imdfData && this.selectedObject.imdfData.type === 'unit') {
+                    this.showProperties(this.selectedObject.imdfData);
+                }
             }
         });
     }
@@ -229,6 +323,12 @@ class IMDFBuilder {
         document.getElementById('newProjectBtn').addEventListener('click', () => this.newProject());
         document.getElementById('saveProjectBtn').addEventListener('click', () => this.saveProject());
         document.getElementById('loadProjectBtn').addEventListener('click', () => this.showLoadProjectModal());
+        const importImdfBtn = document.getElementById('importImdfBtn');
+        const importImdfInput = document.getElementById('importImdfInput');
+        if (importImdfBtn && importImdfInput) {
+            importImdfBtn.addEventListener('click', () => importImdfInput.click());
+            importImdfInput.addEventListener('change', (e) => this.handleImportImdfFile(e));
+        }
 
         // Upload floor plan
         document.getElementById('uploadBtn').addEventListener('click', () => this.uploadFloorplan());
@@ -248,6 +348,10 @@ class IMDFBuilder {
         document.getElementById('deleteBtn').addEventListener('click', () => this.deleteSelected());
 
         // Canvas controls
+        const undoBtn = document.getElementById('undoBtn');
+        const redoBtn = document.getElementById('redoBtn');
+        if (undoBtn) undoBtn.addEventListener('click', () => this.undo());
+        if (redoBtn) redoBtn.addEventListener('click', () => this.redo());
         document.getElementById('zoomInBtn').addEventListener('click', () => this.zoomIn());
         document.getElementById('zoomOutBtn').addEventListener('click', () => this.zoomOut());
         document.getElementById('resetViewBtn').addEventListener('click', () => this.resetView());
@@ -306,6 +410,8 @@ class IMDFBuilder {
             this.canvas.isDrawingMode = false;
             if (tool === 'unit') {
                 this.showDrawingHint('Click to place vertices — double-click or click near start to close the polygon. Esc to cancel.');
+            } else if (tool === 'photo') {
+                this.showDrawingHint('Click anywhere on the floor plan to place the uploaded photo pin.');
             } else {
                 this.hideDrawingHint();
             }
@@ -337,6 +443,12 @@ class IMDFBuilder {
             return;
         }
 
+        if (this.currentTool === 'photo') {
+            const p = this.canvas.getPointer(event.e);
+            if (this.photoManager) this.photoManager.placePhotoAtCanvasPoint(p.x, p.y);
+            return;
+        }
+
         if (this.currentTool === 'select') return;
         if (event.target) return; // clicking an existing object
         if (event.target && event.target._vertexHandle) return;
@@ -347,7 +459,10 @@ class IMDFBuilder {
         }
 
         const raw = this.canvas.getPointer(event.e);
-        const pointer = this.snapEnabled ? this.snapToEdge(raw) : raw;
+        const anchorPt = (this.currentTool === 'unit' && this.polyPoints.length > 0)
+            ? this.polyPoints[this.polyPoints.length - 1]
+            : null;
+        const pointer = this.resolveDrawPoint(raw, anchorPt, !!(event.e && event.e.shiftKey));
 
         switch (this.currentTool) {
             case 'unit':
@@ -370,12 +485,15 @@ class IMDFBuilder {
 
     handleCanvasMove(event) {
         const raw = this.canvas.getPointer(event.e);
-        const pos = this.snapEnabled ? this.snapToEdge(raw) : raw;
+        const anchorPt = (this.currentTool === 'unit' && this.polyPoints.length > 0)
+            ? this.polyPoints[this.polyPoints.length - 1]
+            : null;
+        const pos = this.resolveDrawPoint(raw, anchorPt, !!(event.e && event.e.shiftKey));
 
         // Show snap cursor dot
         this.updateSnapCursor(pos, raw !== pos || this.polyPoints.length > 0);
 
-        // Update rubber-band preview line while drawing polygon
+        // Update rubber-band preview line + live metric segment HUD while drawing polygon
         if (this.currentTool === 'unit' && this.polyPoints.length > 0) {
             const last = this.polyPoints[this.polyPoints.length - 1];
             if (this.previewLine) {
@@ -391,6 +509,19 @@ class IMDFBuilder {
                 });
                 this.canvas.add(this.previewLine);
             }
+            if (this.geo) {
+                const segMetres = Math.hypot(pos.x - last.x, pos.y - last.y) * (this.geo.metresPerPixel || 0.05);
+                this.updateCanvasInfo(`Tool: unit · Segment: ${segMetres.toFixed(2)} m${event.e && event.e.shiftKey ? ' (45° lock)' : ''}`);
+            }
+            this.requestRender();
+        }
+    }
+
+    requestRender() {
+        if (!this.canvas) return;
+        if (typeof this.canvas.requestRenderAll === 'function') {
+            this.canvas.requestRenderAll();
+        } else if (typeof this.canvas.renderAll === 'function') {
             this.canvas.renderAll();
         }
     }
@@ -398,6 +529,11 @@ class IMDFBuilder {
     handleCanvasDblClick(event) {
         if (this.currentTool === 'unit' && this.polyPoints.length >= 3) {
             this.closePolygon();
+            return;
+        }
+        if (this.currentTool === 'select' && event && event.target && event.target.imdfData &&
+            event.target.imdfData.type === 'photo' && this.photoManager) {
+            this.photoManager.openLightboxById(event.target.imdfData.id);
         }
     }
 
@@ -488,7 +624,7 @@ class IMDFBuilder {
         // Clean up preview geometry
         this.cancelPolygonPreview();
 
-        // Build Fabric polygon from the collected points
+        // Build Fabric polygon from the collected points (enable bitmap caching while idle)
         const points = this.polyPoints.map(p => ({ x: p.x, y: p.y }));
         const poly = new fabric.Polygon(points, {
             fill: 'rgba(0, 120, 212, 0.3)',
@@ -496,7 +632,7 @@ class IMDFBuilder {
             strokeWidth: 2,
             selectable: true,
             evented: true,
-            objectCaching: false
+            objectCaching: true
         });
 
         const unit = {
@@ -517,7 +653,8 @@ class IMDFBuilder {
         this.updateCounts();
         this.polyPoints = [];
         this.showDrawingHint('Click to place vertices — double-click or click near start to close the polygon. Esc to cancel.');
-        this.canvas.renderAll();
+        this.pushHistory('add-polygon-unit');
+        this.requestRender();
     }
 
     cancelPolygon() {
@@ -536,96 +673,285 @@ class IMDFBuilder {
         this.canvas.renderAll();
     }
 
-    // ── Edge snapping ─────────────────────────────────────────────
+    // ── Edge snapping (O(1) precomputed nearest-edge lookup field) ────
 
-    // Build the offscreen sampling canvas whenever a new floor plan is loaded.
-    // We draw the background image into an offscreen <canvas> at its natural
-    // resolution so we can read pixel values without CORS issues (the image was
-    // uploaded by the user and served from our own origin).
-    buildSnapCanvas() {
-        const bg = this.canvas.backgroundImage;
-        if (!bg) { this.snapCanvas = null; this.snapCtx = null; return; }
-
-        try {
-            const el = bg._originalElement || bg.getElement && bg.getElement();
-            if (!el) { this.snapCanvas = null; return; }
-
-            const w = el.naturalWidth || el.width || 800;
-            const h = el.naturalHeight || el.height || 600;
-
-            this.snapCanvas = document.createElement('canvas');
-            this.snapCanvas.width = w;
-            this.snapCanvas.height = h;
-            this.snapCtx = this.snapCanvas.getContext('2d');
-            this.snapCtx.drawImage(el, 0, 0, w, h);
-        } catch (e) {
-            // Cross-origin or tainted canvas — silently disable snapping
-            this.snapCanvas = null;
-            this.snapCtx = null;
-        }
+    _getSnapFieldApi() {
+        if (typeof SnapField !== 'undefined' && SnapField) return SnapField;
+        if (typeof window !== 'undefined' && window.SnapField) return window.SnapField;
+        return null;
     }
 
-    // Map a canvas-coordinate point to the nearest dark edge pixel within
-    // snapRadius.  Returns the original point if no edge is found.
+    // Build the nearest-edge lookup field ONCE when a floor plan loads.
+    // Extracts ImageData a single time (capped at 1600 px max dimension) and
+    // computes the exact 2D Euclidean nearest dark pixel table in a Web Worker
+    // (or synchronously in headless Node VM tests), eliminating all per-mousemove
+    // GPU->CPU getImageData() readbacks.
+    async buildSnapCanvasAsync() {
+        const bg = this.canvas && this.canvas.backgroundImage;
+        if (!bg) {
+            this.snapCanvas = null;
+            this.snapCtx = null;
+            this.snapField = null;
+            return null;
+        }
+
+        try {
+            const el = bg._originalElement || (bg.getElement && bg.getElement());
+            if (!el) {
+                this.snapField = null;
+                return null;
+            }
+
+            const natW = el.naturalWidth || el.width || bg.width || 800;
+            const natH = el.naturalHeight || el.height || bg.height || 600;
+            const maxDim = 1600;
+            const ratio = Math.min(1, maxDim / Math.max(natW, natH));
+            const w = Math.max(1, Math.round(natW * ratio));
+            const h = Math.max(1, Math.round(natH * ratio));
+
+            const tmp = document.createElement('canvas');
+            tmp.width = w;
+            tmp.height = h;
+            const ctx = tmp.getContext('2d', { willReadFrequently: true });
+            ctx.drawImage(el, 0, 0, w, h);
+            const imgData = ctx.getImageData(0, 0, w, h);
+
+            // Release 2D context reference so mousemove never touches GPU readback
+            this.snapCanvas = null;
+            this.snapCtx = null;
+
+            const sampleScaleX = w / natW;
+            const sampleScaleY = h / natH;
+            const maxRadiusPx = Math.ceil(64 * Math.max(sampleScaleX, sampleScaleY));
+
+            if (typeof Worker !== 'undefined') {
+                if (!this._snapWorker) {
+                    this._snapWorker = new Worker('/js/snap-worker.js');
+                }
+                const jobId = ++this._snapJobSeq;
+                const copyBuf = imgData.data.slice().buffer;
+                const field = await new Promise((resolve) => {
+                    const onMsg = (ev) => {
+                        if (!ev.data || ev.data.jobId !== jobId) return;
+                        this._snapWorker.removeEventListener('message', onMsg);
+                        resolve({
+                            width: ev.data.width,
+                            height: ev.data.height,
+                            sampleScaleX,
+                            sampleScaleY,
+                            nearestX: new Int16Array(ev.data.nearestXBuffer),
+                            nearestY: new Int16Array(ev.data.nearestYBuffer)
+                        });
+                    };
+                    this._snapWorker.addEventListener('message', onMsg);
+                    this._snapWorker.postMessage(
+                        { type: 'build', jobId, width: w, height: h, maxRadiusPx, rgbaBuffer: copyBuf },
+                        [copyBuf]
+                    );
+                });
+                this.snapField = field;
+                return field;
+            }
+
+            const api = this._getSnapFieldApi();
+            if (api && typeof api.computeNearestEdgeField === 'function') {
+                const raw = api.computeNearestEdgeField(imgData.data, w, h, maxRadiusPx, 0.45);
+                this.snapField = {
+                    width: raw.width,
+                    height: raw.height,
+                    sampleScaleX,
+                    sampleScaleY,
+                    nearestX: raw.nearestX,
+                    nearestY: raw.nearestY
+                };
+                return this.snapField;
+            }
+        } catch {
+            this.snapCanvas = null;
+            this.snapCtx = null;
+            this.snapField = null;
+        }
+        return null;
+    }
+
+    // Synchronous entry point preserved for unit tests and legacy callers
+    buildSnapCanvas() {
+        const bg = this.canvas && this.canvas.backgroundImage;
+        if (!bg) {
+            this.snapCanvas = null;
+            this.snapCtx = null;
+            this.snapField = null;
+            return;
+        }
+        if (typeof Worker === 'undefined') {
+            try {
+                const el = bg._originalElement || (bg.getElement && bg.getElement()) || bg;
+                const natW = el.naturalWidth || el.width || bg.width || 800;
+                const natH = el.naturalHeight || el.height || bg.height || 600;
+                const tmp = document.createElement('canvas');
+                tmp.width = natW;
+                tmp.height = natH;
+                const ctx = tmp.getContext('2d', { willReadFrequently: true });
+                if (ctx && typeof ctx.getImageData === 'function') {
+                    ctx.drawImage(el, 0, 0, natW, natH);
+                    const imgData = ctx.getImageData(0, 0, natW, natH);
+                    const api = this._getSnapFieldApi();
+                    if (api) {
+                        const raw = api.computeNearestEdgeField(imgData.data, natW, natH, 64, 0.45);
+                        this.snapField = {
+                            width: raw.width,
+                            height: raw.height,
+                            sampleScaleX: 1,
+                            sampleScaleY: 1,
+                            nearestX: raw.nearestX,
+                            nearestY: raw.nearestY
+                        };
+                    }
+                }
+                this.snapCanvas = null;
+                this.snapCtx = null;
+            } catch {
+                this.snapField = null;
+            }
+            return;
+        }
+        this.buildSnapCanvasAsync();
+    }
+
+    // O(1) lookup in the precomputed nearest-edge typed array (zero getImageData calls).
     snapToEdge(pt) {
-        if (!this.snapEnabled || !this.snapCtx || !this.canvas.backgroundImage) return pt;
+        if (!this.snapEnabled || !this.snapField || !this.canvas.backgroundImage) return pt;
 
         const bg = this.canvas.backgroundImage;
-        // Background image transform: position and scale
         const bgScaleX = bg.scaleX || 1;
         const bgScaleY = bg.scaleY || 1;
         const bgLeft = bg.left || 0;
         const bgTop = bg.top || 0;
         const bgW = (bg._originalElement ? (bg._originalElement.naturalWidth || bg.width) : bg.width) || 1;
         const bgH = (bg._originalElement ? (bg._originalElement.naturalHeight || bg.height) : bg.height) || 1;
-        const bgOriginX = bgLeft - (bgW * bgScaleX) / 2;
-        const bgOriginY = bgTop - (bgH * bgScaleY) / 2;
+        const bgOriginX = bg.originX === 'center' ? bgLeft - (bgW * bgScaleX) / 2 : bgLeft;
+        const bgOriginY = bg.originY === 'center' ? bgTop - (bgH * bgScaleY) / 2 : bgTop;
 
-        // Convert canvas coords → image pixel coords
-        const imgX = (pt.x - bgOriginX) / bgScaleX;
-        const imgY = (pt.y - bgOriginY) / bgScaleY;
+        const field = this.snapField;
+        const fx = ((pt.x - bgOriginX) / bgScaleX) * field.sampleScaleX;
+        const fy = ((pt.y - bgOriginY) / bgScaleY) * field.sampleScaleY;
+        const ix = Math.round(fx);
+        const iy = Math.round(fy);
 
-        // Scale snap radius from canvas coords to image coords
-        const imgRadius = this.snapRadius / Math.min(bgScaleX, bgScaleY);
+        if (ix < 0 || iy < 0 || ix >= field.width || iy >= field.height) return pt;
 
-        let bestX = pt.x, bestY = pt.y;
-        let bestEdge = 0;
-        let found = false;
+        const idx = iy * field.width + ix;
+        const nx = field.nearestX[idx];
+        const ny = field.nearestY[idx];
+        if (nx < 0 || ny < 0) return pt;
 
-        const r = Math.ceil(imgRadius);
-        const cx = Math.round(imgX), cy = Math.round(imgY);
-        const x0 = Math.max(0, cx - r), x1 = Math.min(this.snapCanvas.width - 1, cx + r);
-        const y0 = Math.max(0, cy - r), y1 = Math.min(this.snapCanvas.height - 1, cy + r);
+        const worldX = bgOriginX + (nx / field.sampleScaleX) * bgScaleX;
+        const worldY = bgOriginY + (ny / field.sampleScaleY) * bgScaleY;
 
-        if (x0 >= x1 || y0 >= y1) return pt;
+        const zoom = (this.canvas && typeof this.canvas.getZoom === 'function' ? this.canvas.getZoom() : 1) || 1;
+        const worldRadius = this.snapRadius / zoom;
+        const dx = worldX - pt.x;
+        const dy = worldY - pt.y;
+        if (dx * dx + dy * dy > worldRadius * worldRadius) return pt;
 
-        const imgData = this.snapCtx.getImageData(x0, y0, x1 - x0 + 1, y1 - y0 + 1);
-        const data = imgData.data;
-        const stride = (x1 - x0 + 1) * 4;
+        return { x: worldX, y: worldY };
+    }
 
-        for (let dy = 0; dy <= y1 - y0; dy++) {
-            for (let dx = 0; dx <= x1 - x0; dx++) {
-                const px = x0 + dx, py = y0 + dy;
-                const distSq = (px - imgX) ** 2 + (py - imgY) ** 2;
-                if (distSq > imgRadius * imgRadius) continue;
+    // Snap first to existing active-level room vertices and wall edges (preventing
+    // sliver gaps and overlapping units), then fall back to O(1) raster edge snap.
+    snapToTopology(pt, excludeObj = null) {
+        if (!this.snapEnabled) return null;
+        const zoom = (this.canvas && typeof this.canvas.getZoom === 'function' ? this.canvas.getZoom() : 1) || 1;
+        const vertTol = 10 / zoom;
+        const edgeTol = 8 / zoom;
+        const vertTolSq = vertTol * vertTol;
+        const edgeTolSq = edgeTol * edgeTol;
 
-                const idx = dy * stride + dx * 4;
-                const r_val = data[idx], g_val = data[idx + 1], b_val = data[idx + 2];
-                const brightness = (r_val + g_val + b_val) / 3;
-                // Lower brightness = darker = more likely an edge/wall
-                const edgeScore = (255 - brightness) / 255;
+        const levelId = this.currentLevel && this.currentLevel.id;
+        let bestVert = null;
+        let bestVertDistSq = vertTolSq;
+        let bestEdgePt = null;
+        let bestEdgeDistSq = edgeTolSq;
 
-                if (edgeScore > 0.4 && edgeScore > bestEdge) {
-                    bestEdge = edgeScore;
-                    // Convert back to canvas coords
-                    bestX = bgOriginX + px * bgScaleX;
-                    bestY = bgOriginY + py * bgScaleY;
-                    found = true;
+        for (const u of this.units) {
+            if (!u.fabricObject || u.fabricObject === excludeObj) continue;
+            if (levelId && u.levelId && u.levelId !== levelId) continue;
+            const pts = u.fabricObject.type === 'polygon'
+                ? this.polygonCanvasPoints(u.fabricObject)
+                : this.rectCanvasPoints(u.fabricObject);
+            if (!pts || pts.length < 3) continue;
+
+            for (let i = 0; i < pts.length; i++) {
+                const v = pts[i];
+                const d2 = (v.x - pt.x) ** 2 + (v.y - pt.y) ** 2;
+                if (d2 <= bestVertDistSq) {
+                    bestVertDistSq = d2;
+                    bestVert = { x: v.x, y: v.y };
+                }
+
+                const next = pts[(i + 1) % pts.length];
+                const vx = next.x - v.x;
+                const vy = next.y - v.y;
+                const lenSq = vx * vx + vy * vy;
+                if (lenSq < 1e-9) continue;
+                let t = ((pt.x - v.x) * vx + (pt.y - v.y) * vy) / lenSq;
+                t = Math.max(0, Math.min(1, t));
+                const projX = v.x + t * vx;
+                const projY = v.y + t * vy;
+                const ed2 = (projX - pt.x) ** 2 + (projY - pt.y) ** 2;
+                if (ed2 <= bestEdgeDistSq) {
+                    bestEdgeDistSq = ed2;
+                    bestEdgePt = { x: projX, y: projY };
                 }
             }
         }
 
-        return found ? { x: bestX, y: bestY } : pt;
+        return bestVert || bestEdgePt;
+    }
+
+    resolveDrawPoint(rawPt, anchorPt = null, shiftKey = false, excludeObj = null) {
+        let candidate = rawPt;
+        if (shiftKey && anchorPt) {
+            const dx = rawPt.x - anchorPt.x;
+            const dy = rawPt.y - anchorPt.y;
+            const dist = Math.hypot(dx, dy);
+            if (dist > 1e-6) {
+                const step = Math.PI / 4; // 45-degree increments
+                const snappedAngle = Math.round(Math.atan2(dy, dx) / step) * step;
+                candidate = {
+                    x: anchorPt.x + dist * Math.cos(snappedAngle),
+                    y: anchorPt.y + dist * Math.sin(snappedAngle)
+                };
+            }
+        }
+        if (!this.snapEnabled) return candidate;
+        const topo = this.snapToTopology(candidate, excludeObj);
+        if (topo) return topo;
+        return this.snapToEdge(candidate);
+    }
+
+    computeUnitMetrics(obj) {
+        if (!obj || !this.geo) return null;
+        const pts = obj.type === 'polygon'
+            ? this.polygonCanvasPoints(obj)
+            : this.rectCanvasPoints(obj);
+        if (!pts || pts.length < 3) return null;
+
+        const local = pts.map((p) => this.geo.toLocalMetres(p.x, p.y));
+        let area2 = 0;
+        let perimeterM = 0;
+        for (let i = 0; i < local.length; i++) {
+            const a = local[i];
+            const b = local[(i + 1) % local.length];
+            area2 += a.east * b.north - b.east * a.north;
+            perimeterM += Math.hypot(b.east - a.east, b.north - a.north);
+        }
+        const areaSqM = Math.abs(area2) / 2;
+        return {
+            areaSqM,
+            areaSqFt: areaSqM * 10.7639104,
+            perimeterM
+        };
     }
 
     // ── Rectangle unit (legacy quick-place) ──────────────────────
@@ -655,13 +981,16 @@ class IMDFBuilder {
         this.units.push(unit);
         this.canvas.add(rect);
         this.updateCounts();
+        this.pushHistory('add-rect-unit');
     }
 
     placeAmenity(pointer) {
         const circle = new fabric.Circle({
             left: pointer.x,
             top: pointer.y,
-            radius: Math.max(2, 15 / this.canvas.getZoom()),
+            originX: 'center',
+            originY: 'center',
+            radius: Math.max(2, 12 / this.canvas.getZoom()),
             fill: 'rgba(40, 167, 69, 0.5)',
             stroke: '#28a745',
             strokeWidth: 2
@@ -680,6 +1009,7 @@ class IMDFBuilder {
         this.amenities.push(amenity);
         this.canvas.add(circle);
         this.updateCounts();
+        this.pushHistory('add-amenity');
     }
 
     placeFixture(pointer) {
@@ -700,6 +1030,7 @@ class IMDFBuilder {
         this.fixtures.push(fixture);
         this.canvas.add(line);
         this.updateCounts();
+        this.pushHistory('add-fixture');
     }
 
     placeOpening(pointer) {
@@ -720,10 +1051,12 @@ class IMDFBuilder {
         this.openings.push(opening);
         this.canvas.add(line);
         this.updateCounts();
+        this.pushHistory('add-opening');
     }
 
     handleSelection(event) {
         const obj = event.selected[0];
+        if (obj && (obj._vertexHandle || obj._photoHeadingHandle)) return;
         if (obj && obj.imdfData) {
             this.selectedObject = obj;
             this.showProperties(obj.imdfData);
@@ -734,12 +1067,22 @@ class IMDFBuilder {
         } else {
             this.removeVertexHandles();
         }
+        // Show on-canvas camera cone heading handle when a photo pin is selected
+        if (this.photoManager) {
+            if (obj && obj.imdfData && obj.imdfData.type === 'photo' && this.currentTool === 'select') {
+                this.photoManager.showHeadingHandle(obj.imdfData);
+            } else {
+                this.photoManager.removeHeadingHandle();
+            }
+        }
     }
 
     clearSelection() {
         this.selectedObject = null;
         this.removeVertexHandles();
-        document.getElementById('propertiesPanel').innerHTML = '<p class="hint">Select an item to edit its properties</p>';
+        if (this.photoManager) this.photoManager.removeHeadingHandle();
+        const panel = document.getElementById('propertiesPanel');
+        if (panel) panel.innerHTML = '<p class="hint">Select an item to edit its properties</p>';
     }
 
     showProperties(data) {
@@ -750,15 +1093,86 @@ class IMDFBuilder {
             unit: 'Unit / Room',
             amenity: 'Amenity',
             fixture: 'Fixture',
-            opening: 'Opening / Door'
+            opening: 'Opening / Door',
+            photo: 'Photo Viewpoint'
         };
         const typeLabel = typeMap[data.type] || (data.levelId ? 'Item' : 'Unknown');
 
         let html = `<span class="prop-type-badge">${typeLabel}</span>`;
 
-        // Vertex-edit tip for polygons
+        if (data.type === 'photo') {
+            const levelUnits = this.units.filter(u => !data.levelId || u.levelId === data.levelId);
+            const unitOptions = ['<option value="">(Unassigned)</option>']
+                .concat(levelUnits.map(u => `<option value="${u.id}" ${data.unitId === u.id ? 'selected' : ''}>${u.name || u.id}</option>`))
+                .join('');
+            html += `
+                <div class="property-field">
+                    <label>ID:</label>
+                    <input type="text" value="${data.id || ''}" readonly />
+                </div>
+                <div class="property-field">
+                    <label>Linked Unit (unit_id):</label>
+                    <select id="prop-photo-unit">${unitOptions}</select>
+                </div>
+                <div class="property-field">
+                    <label>Caption:</label>
+                    <input type="text" id="prop-photo-caption" value="${(data.caption || '').replace(/"/g, '&quot;')}" />
+                </div>
+                <div class="property-field">
+                    <label>Heading (° clockwise from North):</label>
+                    <input type="number" id="prop-photo-heading" min="0" max="359" step="5" value="${data.heading_deg ?? 0}" />
+                </div>
+                <div class="property-field">
+                    <label>Field of View (°):</label>
+                    <input type="number" id="prop-photo-fov" min="20" max="140" step="5" value="${data.fov_deg ?? 70}" />
+                </div>
+                <button id="openPhotoLightboxBtn" type="button" class="btn btn-primary" style="width: 100%; margin-top: 8px;">
+                    View Full Photo
+                </button>
+            `;
+            panel.innerHTML = html;
+            const applyPhotoChanges = () => {
+                const unitSel = document.getElementById('prop-photo-unit');
+                const capIn = document.getElementById('prop-photo-caption');
+                const headIn = document.getElementById('prop-photo-heading');
+                const fovIn = document.getElementById('prop-photo-fov');
+                if (unitSel) {
+                    data.unitId = unitSel.value || null;
+                    const u = this.units.find(x => x.id === data.unitId);
+                    data.unitName = u ? u.name : 'Unassigned';
+                }
+                if (capIn) data.caption = capIn.value;
+                if (headIn) data.heading_deg = ((parseFloat(headIn.value) || 0) % 360 + 360) % 360;
+                if (fovIn) data.fov_deg = Math.min(140, Math.max(20, parseFloat(fovIn.value) || 70));
+                if (this.photoManager) {
+                    this.photoManager.refreshPinGraphic(data, false);
+                    this.photoManager.renderGallery();
+                }
+            };
+            panel.querySelectorAll('input:not([readonly]), select').forEach(el => {
+                el.addEventListener('change', applyPhotoChanges);
+            });
+            const viewBtn = document.getElementById('openPhotoLightboxBtn');
+            if (viewBtn && this.photoManager) {
+                viewBtn.addEventListener('click', () => this.photoManager.openLightboxById(data.id));
+            }
+            return;
+        }
+
+        // Vertex-edit tip & calibrated metric area/perimeter readout for units
         if (data.type === 'unit' && this.selectedObject && this.selectedObject.type === 'polygon') {
-            html += `<p class="hint" style="margin-bottom:8px">🔴 Drag the orange dots to reshape the room.</p>`;
+            html += `<p class="hint" style="margin-bottom:8px">🔴 Drag the orange dots to reshape the room (hold Shift for 45°).</p>`;
+        }
+        if (data.type === 'unit' && (this.selectedObject || data.fabricObject)) {
+            const metrics = this.computeUnitMetrics(data.fabricObject || this.selectedObject);
+            if (metrics) {
+                html += `
+                    <div class="unit-metrics-badge">
+                        <span>Area: ${metrics.areaSqM.toFixed(2)} m² (${metrics.areaSqFt.toFixed(0)} ft²)</span>
+                        <span>Perim: ${metrics.perimeterM.toFixed(2)} m</span>
+                    </div>
+                `;
+            }
         }
 
         // Read-only ID
@@ -779,21 +1193,17 @@ class IMDFBuilder {
         }
 
         if (data.category !== undefined) {
+            const catalog = IMDFBuilder.CATEGORIES_BY_TYPE[data.type] || IMDFBuilder.CATEGORIES_BY_TYPE.unit;
+            const entries = catalog.some((c) => c.value === data.category) || !data.category
+                ? catalog
+                : [{ value: data.category, label: `${data.category} (Custom IMDF)` }, ...catalog];
+            const optionsHtml = entries
+                .map((c) => `<option value="${c.value}" ${data.category === c.value ? 'selected' : ''}>${c.label}</option>`)
+                .join('');
             html += `
                 <div class="property-field">
                     <label>Category:</label>
-                    <select id="prop-category">
-                        <option value="room" ${data.category === 'room' ? 'selected' : ''}>Room</option>
-                        <option value="office" ${data.category === 'office' ? 'selected' : ''}>Office</option>
-                        <option value="conference" ${data.category === 'conference' ? 'selected' : ''}>Conference Room</option>
-                        <option value="seating" ${data.category === 'seating' ? 'selected' : ''}>Seating</option>
-                        <option value="restroom" ${data.category === 'restroom' ? 'selected' : ''}>Restroom</option>
-                        <option value="elevator" ${data.category === 'elevator' ? 'selected' : ''}>Elevator</option>
-                        <option value="stairs" ${data.category === 'stairs' ? 'selected' : ''}>Stairs</option>
-                        <option value="wall" ${data.category === 'wall' ? 'selected' : ''}>Wall</option>
-                        <option value="door" ${data.category === 'door' ? 'selected' : ''}>Door</option>
-                        <option value="unspecified" ${data.category === 'unspecified' ? 'selected' : ''}>Unspecified</option>
-                    </select>
+                    <select id="prop-category">${optionsHtml}</select>
                 </div>
             `;
         }
@@ -814,6 +1224,37 @@ class IMDFBuilder {
                 Update Properties
             </button>
         `;
+
+        // Room-linked DESIGN.md finish schedule & 60-30-10 swatches when viewing a concept collection
+        if (
+            data.type === 'unit' &&
+            this.photoManager &&
+            this.photoManager.activeDesignSystem &&
+            this.photoManager.activeDesignSystem.available
+        ) {
+            const ds = this.photoManager.activeDesignSystem;
+            const roomSpec = ds.roomsByUnitId && ds.roomsByUnitId[data.id];
+            if (roomSpec) {
+                const finishRows = (roomSpec.shellFinishes || [])
+                    .map((f) => {
+                        const chipStyle = f.hex ? `background:${f.hex};` : 'background:transparent;';
+                        const codeTag = f.code ? ` <code>${f.code}</code>` : '';
+                        return `<div class="design-swatch-row">
+                            <span class="design-swatch-chip" style="${chipStyle}" title="${f.hex || ''}"></span>
+                            <span class="design-swatch-surface">${f.surface}:</span>
+                            <span>${f.label}${codeTag}</span>
+                        </div>`;
+                    })
+                    .join('');
+                html += `
+                    <div class="design-finishes-card">
+                        <h3>${ds.name || 'Concept Finishes'}</h3>
+                        ${roomSpec.signatureNotes ? `<p class="design-finishes-notes">${roomSpec.signatureNotes}</p>` : ''}
+                        <div class="design-swatch-list">${finishRows}</div>
+                    </div>
+                `;
+            }
+        }
 
         panel.innerHTML = html;
 
@@ -837,6 +1278,7 @@ class IMDFBuilder {
         const exchangeInput = document.getElementById('prop-exchangeId');
         if (exchangeInput !== null) data.exchangeId = exchangeInput.value;
 
+        this.pushHistory('edit-properties');
         this.showToast('Properties updated', 'success');
     }
 
@@ -859,10 +1301,13 @@ class IMDFBuilder {
         this.amenities = this.amenities.filter(a => a.id !== data.id);
         this.fixtures = this.fixtures.filter(f => f.id !== data.id);
         this.openings = this.openings.filter(o => o.id !== data.id);
+        if (this.photos) this.photos = this.photos.filter(p => p.id !== data.id);
 
         this.selectedObject = null;
         this.clearSelection();
         this.updateCounts();
+        if (this.photoManager) this.photoManager.renderGallery();
+        this.pushHistory('delete-item');
     }
 
     addLevel(options) {
@@ -951,10 +1396,12 @@ class IMDFBuilder {
     applyLevelVisibility() {
         const showAll = this.levels.length <= 1 || !this.currentLevel;
         const currentId = this.currentLevel && this.currentLevel.id;
+        const photosVisible = this.photoManager ? this.photoManager.visible : true;
 
         this.canvas.getObjects().forEach(obj => {
             if (!obj.imdfData) return;
-            const visible = showAll || obj.imdfData.levelId === currentId;
+            const onLevel = showAll || obj.imdfData.levelId === currentId;
+            const visible = obj.imdfData.type === 'photo' ? (onLevel && photosVisible) : onLevel;
             obj.set({ visible, evented: visible, selectable: visible });
         });
 
@@ -963,6 +1410,7 @@ class IMDFBuilder {
             this.clearSelection();
         }
         this.canvas.renderAll();
+        if (this.photoManager) this.photoManager.renderGallery();
     }
 
     removeLevel(levelId) {
@@ -983,6 +1431,7 @@ class IMDFBuilder {
         this.amenities = this.amenities.filter(a => a.levelId !== levelId);
         this.fixtures = this.fixtures.filter(f => f.levelId !== levelId);
         this.openings = this.openings.filter(o => o.levelId !== levelId);
+        if (this.photos) this.photos = this.photos.filter(p => p.levelId !== levelId);
 
         if (this.currentLevel && this.currentLevel.id === levelId) {
             this.currentLevel = null;
@@ -1051,10 +1500,20 @@ class IMDFBuilder {
 
     // ── Multi-page PDF floor plans (issue #13) ────────────────────
 
+    async getPdfDocument(pdfUrl) {
+        if (this.pdfDocCache.has(pdfUrl)) {
+            return this.pdfDocCache.get(pdfUrl);
+        }
+        const pdfjs = await this.ensurePdfJs();
+        const pdf = await pdfjs.getDocument(pdfUrl).promise;
+        this.pdfDocCache.set(pdfUrl, pdf);
+        return pdf;
+    }
+
     async getPdfPageCount(url) {
-        if (!/\.pdf($|\?)/i.test(url) || !window.pdfjsLib) return 0;
+        if (!/\.pdf($|\?)/i.test(url)) return 0;
         try {
-            const pdf = await pdfjsLib.getDocument(url).promise;
+            const pdf = await this.getPdfDocument(url);
             return pdf.numPages;
         } catch {
             return 0;
@@ -1140,79 +1599,109 @@ class IMDFBuilder {
         this.showToast(`Created ${pageCount} levels, one per PDF page`, 'success');
     }
 
+    _cacheFloorplanAsset(key, entry) {
+        if (this.floorplanAssetCache.has(key)) {
+            this.floorplanAssetCache.delete(key);
+        } else if (this.floorplanAssetCache.size >= 8) {
+            const oldestKey = this.floorplanAssetCache.keys().next().value;
+            this.floorplanAssetCache.delete(oldestKey);
+        }
+        this.floorplanAssetCache.set(key, entry);
+    }
+
     async loadFloorplanToCanvas(imageUrl, page) {
-        // A PDF can't be drawn as an <img>; rasterize the requested page first
-        // (issue #4 for PDFs at all, issue #13 for pages beyond the first).
+        const pageNum = page || 1;
+        const cacheKey = `${imageUrl}#${pageNum}`;
+        const cached = this.floorplanAssetCache.get(cacheKey);
+        if (cached && cached.img) {
+            this.canvas.backgroundImage = cached.img;
+            this.snapField = cached.snapField || null;
+            this.fitFloorplanViewport();
+            this.requestRender();
+            return;
+        }
+
         const isPdf = /\.pdf($|\?)/i.test(imageUrl);
         const isSvg = /\.svg($|\?)/i.test(imageUrl);
 
         if (isSvg) {
-            await this.loadSvgToCanvas(imageUrl);
+            await this.loadSvgToCanvas(imageUrl, cacheKey);
             return;
         }
 
-        const sourceUrl = isPdf
-            ? await this.renderPdfToDataUrl(imageUrl, page || 1)
-            : imageUrl;
-
-        // Fabric v6 returns a Promise from fromURL (the old callback form is gone).
-        const img = await fabric.Image.fromURL(sourceUrl);
+        let img;
+        if (isPdf) {
+            // Pass rendered <canvas> directly to fabric.Image — eliminates PNG toDataURL base64 encode/decode!
+            const pdfCanvas = await this.renderPdfToCanvas(imageUrl, pageNum, 2);
+            img = new fabric.Image(pdfCanvas);
+        } else {
+            img = await fabric.Image.fromURL(imageUrl);
+        }
         if (!img) {
             throw new Error('Failed to load floor plan image');
         }
 
-        img.set({ selectable: false, evented: false });
+        img.set({
+            left: 0,
+            top: 0,
+            originX: 'left',
+            originY: 'top',
+            scaleX: 1,
+            scaleY: 1,
+            selectable: false,
+            evented: false
+        });
 
-        // Fabric v6: backgroundImage is a property; setBackgroundImage() was removed.
         this.canvas.backgroundImage = img;
-        this.refitBackground();
-        this.buildSnapCanvas();
-        this.canvas.renderAll();
+        this.fitFloorplanViewport();
+        const snapField = await this.buildSnapCanvasAsync();
+        this._cacheFloorplanAsset(cacheKey, { img, snapField });
+        this.requestRender();
     }
 
-    async renderPdfToDataUrl(pdfUrl, pageNumber, scale) {
-        if (!window.pdfjsLib) {
-            throw new Error('PDF support failed to load. Please refresh and try again.');
-        }
-        const pdf = await pdfjsLib.getDocument(pdfUrl).promise;
+    async renderPdfToCanvas(pdfUrl, pageNumber, scale) {
+        const pdf = await this.getPdfDocument(pdfUrl);
         const page = Math.min(Math.max(parseInt(pageNumber, 10) || 1, 1), pdf.numPages);
         const pdfPage = await pdf.getPage(page);
-        // Render at 2x so the background stays crisp when zoomed in; thumbnails
-        // pass a smaller scale.
         const viewport = pdfPage.getViewport({ scale: scale || 2 });
         const tmpCanvas = document.createElement('canvas');
         tmpCanvas.width = viewport.width;
         tmpCanvas.height = viewport.height;
         await pdfPage.render({ canvasContext: tmpCanvas.getContext('2d'), viewport }).promise;
+        return tmpCanvas;
+    }
+
+    async renderPdfToDataUrl(pdfUrl, pageNumber, scale) {
+        const tmpCanvas = await this.renderPdfToCanvas(pdfUrl, pageNumber, scale);
         return tmpCanvas.toDataURL('image/png');
     }
 
-    refitBackground() {
-        const bg = this.canvas.backgroundImage;
+    // Fit the camera (viewportTransform) around the world-space 1:1 floor plan
+    // without mutating any IMDF feature geometry or georeference calibration.
+    fitFloorplanViewport() {
+        const bg = this.canvas && this.canvas.backgroundImage;
         if (!bg) return;
 
-        // Natural dimensions — for a Fabric Image use width/height; for an SVG
-        // Group use the original width/height stored on the object.
         const naturalW = bg._originalElement ? bg._originalElement.naturalWidth || bg.width : bg.width;
         const naturalH = bg._originalElement ? bg._originalElement.naturalHeight || bg.height : bg.height;
         const srcW = naturalW || bg.width || 1;
         const srcH = naturalH || bg.height || 1;
+        const cw = this.canvas.width || 800;
+        const ch = this.canvas.height || 600;
 
-        const scale = Math.min(
-            this.canvas.width / srcW,
-            this.canvas.height / srcH
-        ) * 0.9;
+        const scale = Math.min(cw / srcW, ch / srcH) * 0.9;
+        const panX = (cw - srcW * scale) / 2;
+        const panY = (ch - srcH * scale) / 2;
+        const vpt = [scale, 0, 0, scale, panX, panY];
 
-        bg.scale(scale);
-        bg.set({
-            left: this.canvas.width / 2,
-            top: this.canvas.height / 2,
-            originX: 'center',
-            originY: 'center'
-        });
+        if (typeof this.canvas.setViewportTransform === 'function') {
+            this.canvas.setViewportTransform(vpt);
+        } else {
+            this.canvas.viewportTransform = vpt;
+        }
     }
 
-    async loadSvgToCanvas(svgUrl) {
+    async loadSvgToCanvas(svgUrl, cacheKey) {
         // Fabric v6 exposes loadSVGFromURL on the util namespace.
         const loadFn = (fabric.util && fabric.util.loadSVGFromURL)
             ? fabric.util.loadSVGFromURL
@@ -1230,12 +1719,22 @@ class IMDFBuilder {
         });
 
         const group = fabric.util.groupSVGElements(objects, options);
-        group.set({ selectable: false, evented: false });
+        group.set({
+            left: 0,
+            top: 0,
+            originX: 'left',
+            originY: 'top',
+            scaleX: 1,
+            scaleY: 1,
+            selectable: false,
+            evented: false
+        });
 
         this.canvas.backgroundImage = group;
-        this.refitBackground();
-        this.buildSnapCanvas();
-        this.canvas.renderAll();
+        this.fitFloorplanViewport();
+        const snapField = await this.buildSnapCanvasAsync();
+        if (cacheKey) this._cacheFloorplanAsset(cacheKey, { img: group, snapField });
+        this.requestRender();
     }
 
     zoomIn() {
@@ -1249,28 +1748,41 @@ class IMDFBuilder {
     }
 
     resetView() {
-        this.canvas.setZoom(1);
-        this.canvas.viewportTransform = [1, 0, 0, 1, 0, 0];
+        if (this.canvas.backgroundImage) {
+            this.fitFloorplanViewport();
+        } else {
+            this.canvas.setZoom(1);
+            this.canvas.viewportTransform = [1, 0, 0, 1, 0, 0];
+        }
         this.canvas.renderAll();
     }
 
-    // Everything needed to rebuild the project: the IMDF coordinates for export
-    // AND the canvas geometry for redrawing (issue #12).
+    // Schema v3: IMDF WGS84 coordinates + native-image-space georeferencing are
+    // the sole canonical geometry source of truth.
     collectProjectData() {
         this.syncGeoFromInputs();
-        const projectName = document.getElementById('projectName').value || 'Untitled Project';
+        const projectNameEl = document.getElementById('projectName');
+        const buildingNameEl = document.getElementById('buildingName');
+        const projectName = (projectNameEl && projectNameEl.value) || this.venueName || 'Untitled Project';
+        const buildingName = (buildingNameEl && buildingNameEl.value) || 'Building';
+
+        if (!this.venueId) this.venueId = this.generateUUID();
+        if (!this.buildingId) this.buildingId = this.generateUUID();
 
         return {
             schemaVersion: IMDFBuilder.SCHEMA_VERSION,
             projectName: projectName,
             georeference: this.geo.toJSON(),
             venue: {
-                name: projectName,
-                category: 'businesscampus',
+                id: this.venueId,
+                name: this.venueName || projectName,
+                category: this.venueCategory || 'businesscampus',
                 coordinates: [this.geo.lon, this.geo.lat]
             },
             building: {
-                name: document.getElementById('buildingName').value || 'Building'
+                id: this.buildingId,
+                name: buildingName,
+                category: this.buildingCategory || 'unspecified'
             },
             address: this.collectAddress(),
             levels: this.levels.map(l => ({
@@ -1278,6 +1790,7 @@ class IMDFBuilder {
                 name: l.name,
                 ordinal: l.ordinal,
                 short_name: l.short_name,
+                category: l.category || 'unspecified',
                 outdoor: !!l.outdoor,
                 floorplan: l.floorplan || null
             })),
@@ -1287,9 +1800,9 @@ class IMDFBuilder {
                 name: u.name,
                 category: u.category,
                 restriction: u.restriction,
+                ...(u.accessibility ? { accessibility: u.accessibility } : {}),
                 exchangeId: u.exchangeId || '',
                 levelId: u.levelId,
-                canvas: this.captureCanvasState(u.fabricObject),
                 coordinates: this.getObjectCoordinates(u.fabricObject),
                 display_point: this.getDisplayPoint(u.fabricObject)
             })),
@@ -1298,29 +1811,32 @@ class IMDFBuilder {
                 type: 'amenity',
                 name: a.name,
                 category: a.category,
+                ...(a.unitIds ? { unitIds: a.unitIds } : {}),
                 levelId: a.levelId,
-                canvas: this.captureCanvasState(a.fabricObject),
                 coordinates: this.getPointCoordinates(a.fabricObject)
             })),
             fixtures: this.fixtures.map(f => ({
                 id: f.id,
                 type: 'fixture',
+                ...(f.name ? { name: f.name } : {}),
                 category: f.category,
+                ...(f.widthMetres ? { widthMetres: f.widthMetres } : {}),
                 levelId: f.levelId,
-                canvas: this.captureCanvasState(f.fabricObject),
-                coordinates: this.getLineCoordinates(f.fabricObject)
+                coordinates: f.fabricObject && f.fabricObject.type === 'polygon'
+                    ? this.getObjectCoordinates(f.fabricObject)
+                    : this.getLineCoordinates(f.fabricObject)
             })),
             openings: this.openings.map(o => ({
                 id: o.id,
                 type: 'opening',
+                ...(o.name ? { name: o.name } : {}),
                 category: o.category,
-                door: o.door || 'yes',
+                door: o.door !== undefined ? o.door : 'yes',
                 levelId: o.levelId,
-                canvas: this.captureCanvasState(o.fabricObject),
                 coordinates: this.getLineCoordinates(o.fabricObject)
             })),
             floorplanImage: this.floorplanImage,
-            createdAt: new Date().toISOString()
+            createdAt: this.createdAt || new Date().toISOString()
         };
     }
 
@@ -1329,14 +1845,17 @@ class IMDFBuilder {
             const el = document.getElementById(id);
             return el && el.value.trim() ? el.value.trim() : null;
         };
-        const address = {
+        const fields = {
             address: val('addrStreet'),
+            unit: this.addressUnit || null,
             locality: val('addrLocality'),
             province: val('addrProvince'),
             country: val('addrCountry'),
             postal_code: val('addrPostcode')
         };
-        return Object.values(address).some(Boolean) ? address : null;
+        if (!Object.values(fields).some(Boolean)) return null;
+        if (!this.addressId) this.addressId = this.generateUUID();
+        return { id: this.addressId, ...fields };
     }
 
     applyAddress(address) {
@@ -1345,6 +1864,8 @@ class IMDFBuilder {
             if (el) el.value = value || '';
         };
         const a = address || {};
+        this.addressId = a.id || null;
+        this.addressUnit = a.unit || null;
         set('addrStreet', a.address);
         set('addrLocality', a.locality);
         set('addrProvince', a.province);
@@ -1370,6 +1891,9 @@ class IMDFBuilder {
 
             if (response.ok && result.success) {
                 this.projectId = result.projectId;
+                if (this.photoManager) {
+                    await this.photoManager.saveSidecar(this.projectId);
+                }
                 this.showToast('Project saved successfully!', 'success');
             } else {
                 this.showToast('Save failed: ' + (result.error || `HTTP ${response.status}`), 'error');
@@ -1411,71 +1935,66 @@ class IMDFBuilder {
         }
     }
 
-    // Rebuild a Fabric object from the canvas state stored at save time.
-    // Falls back to re-projecting the IMDF coordinates for pre-v2 projects, and
-    // only then to a placeholder.
+    // Schema v3: Rebuild every Fabric object deterministically from its canonical
+    // IMDF WGS84 GeoJSON coordinates projected into 1:1 native floorplan pixels.
     rebuildFabricObject(item, kind) {
-        const state = item.canvas;
         const styles = {
             unit: { fill: 'rgba(0, 120, 212, 0.3)', stroke: '#0078d4', strokeWidth: 2 },
             amenity: { fill: 'rgba(40, 167, 69, 0.5)', stroke: '#28a745', strokeWidth: 2 },
-            fixture: { stroke: '#6c757d', strokeWidth: 3 },
+            fixture: { fill: 'rgba(108, 117, 125, 0.25)', stroke: '#6c757d', strokeWidth: 3 },
             opening: { stroke: '#dc3545', strokeWidth: 4 }
         };
         const style = styles[kind] || styles.unit;
 
-        const common = state ? {
-            left: state.left,
-            top: state.top,
-            angle: state.angle || 0,
-            scaleX: state.scaleX || 1,
-            scaleY: state.scaleY || 1
-        } : {};
-
         if (kind === 'unit') {
-            if (state && state.type === 'polygon' && state.points && state.points.length >= 3) {
-                return new fabric.Polygon(state.points.map(p => ({ x: p.x, y: p.y })), {
-                    ...style, ...common, objectCaching: false
-                });
-            }
-            if (state && state.type === 'rect') {
-                return new fabric.Rect({ ...style, ...common, width: state.width, height: state.height });
-            }
-            // Pre-v2 project: re-project the stored lon/lat ring back to canvas.
             const ring = item.coordinates && item.coordinates[0];
-            if (ring && ring.length >= 3) {
-                const points = ring.slice(0, -1).map(([lon, lat]) => this.geo.toCanvas(lon, lat));
-                if (points.length >= 3) {
-                    return new fabric.Polygon(points, { ...style, objectCaching: false });
+            if (Array.isArray(ring) && ring.length >= 3) {
+                const closed = ring.length > 3 &&
+                    ring[0][0] === ring[ring.length - 1][0] &&
+                    ring[0][1] === ring[ring.length - 1][1];
+                const verts = (closed ? ring.slice(0, -1) : ring).map(([lon, lat]) => this.geo.toCanvas(lon, lat));
+                if (verts.length >= 3) {
+                    return new fabric.Polygon(verts, { ...style, objectCaching: true });
                 }
             }
             return new fabric.Rect({ ...style, left: 100, top: 100, width: 100, height: 100 });
         }
 
         if (kind === 'amenity') {
-            const radius = (state && state.radius) || Math.max(2, 15 / this.canvas.getZoom());
-            if (state) {
-                return new fabric.Circle({ ...style, ...common, radius });
-            }
-            const c = item.coordinates
+            const radius = 12;
+            const c = Array.isArray(item.coordinates) && item.coordinates.length >= 2
                 ? this.geo.toCanvas(item.coordinates[0], item.coordinates[1])
                 : { x: 200, y: 200 };
-            return new fabric.Circle({ ...style, left: c.x, top: c.y, radius });
+            return new fabric.Circle({
+                ...style,
+                left: c.x,
+                top: c.y,
+                originX: 'center',
+                originY: 'center',
+                radius
+            });
         }
 
-        // Fixtures and openings are lines. These were never restored at all
-        // before — the load path simply had no loop for them (issue #12).
-        let x1, y1, x2, y2;
-        if (state && state.x1 !== undefined) {
-            x1 = state.x1; y1 = state.y1; x2 = state.x2; y2 = state.y2;
-        } else if (item.coordinates && item.coordinates.length >= 2) {
-            const a = this.geo.toCanvas(item.coordinates[0][0], item.coordinates[0][1]);
-            const b = this.geo.toCanvas(item.coordinates[1][0], item.coordinates[1][1]);
-            x1 = a.x; y1 = a.y; x2 = b.x; y2 = b.y;
-        } else {
-            x1 = 100; y1 = 100; x2 = 150; y2 = 100;
+        // Fixtures imported from exported IMDF archives may carry polygonal rings
+        if (kind === 'fixture' && Array.isArray(item.coordinates) && Array.isArray(item.coordinates[0]) && Array.isArray(item.coordinates[0][0])) {
+            const ring = item.coordinates[0];
+            const closed = ring.length > 3 &&
+                ring[0][0] === ring[ring.length - 1][0] &&
+                ring[0][1] === ring[ring.length - 1][1];
+            const verts = (closed ? ring.slice(0, -1) : ring).map(([lon, lat]) => this.geo.toCanvas(lon, lat));
+            if (verts.length >= 3) {
+                return new fabric.Polygon(verts, { ...style, objectCaching: true });
+            }
         }
-        return new fabric.Line([x1, y1, x2, y2], style);
+
+        // Linear fixtures and openings
+        let x1 = 100, y1 = 100, x2 = 150, y2 = 100;
+        if (Array.isArray(item.coordinates) && item.coordinates.length >= 2 && typeof item.coordinates[0][0] === 'number') {
+            const a = this.geo.toCanvas(item.coordinates[0][0], item.coordinates[0][1]);
+            const b = this.geo.toCanvas(item.coordinates[item.coordinates.length - 1][0], item.coordinates[item.coordinates.length - 1][1]);
+            x1 = a.x; y1 = a.y; x2 = b.x; y2 = b.y;
+        }
+        return new fabric.Line([x1, y1, x2, y2], { stroke: style.stroke, strokeWidth: style.strokeWidth });
     }
 
     restoreCollection(items, kind, target) {
@@ -1489,6 +2008,85 @@ class IMDFBuilder {
         });
     }
 
+    async applyProjectPayload(projectId, projectName, data, options = {}) {
+        const d = data || {};
+
+        this.removeVertexHandles();
+        this.canvas.clear();
+        this.canvas.backgroundImage = null;
+        this.levels = [];
+        this.units = [];
+        this.amenities = [];
+        this.fixtures = [];
+        this.openings = [];
+        this.photos = [];
+        this.venueId = (d.venue && d.venue.id) || this.generateUUID();
+        this.venueName = (d.venue && d.venue.name) || projectName || '';
+        this.venueCategory = (d.venue && d.venue.category) || 'businesscampus';
+        this.buildingId = (d.building && d.building.id) || this.generateUUID();
+        this.buildingCategory = (d.building && d.building.category) || 'unspecified';
+        this.createdAt = d.createdAt || null;
+        this.currentLevel = null;
+
+        this.projectId = projectId || null;
+        const projNameEl = document.getElementById('projectName');
+        if (projNameEl) projNameEl.value = projectName || d.projectName || '';
+        const bldNameEl = document.getElementById('buildingName');
+        if (bldNameEl) bldNameEl.value = (d.building && d.building.name) || 'Building';
+
+        if (d.georeference) {
+            this.geo = new Georeference(d.georeference);
+        } else if (d.venue && Array.isArray(d.venue.coordinates)) {
+            this.geo = new Georeference({
+                lon: d.venue.coordinates[0],
+                lat: d.venue.coordinates[1]
+            });
+        } else {
+            this.geo = new Georeference({});
+        }
+        this.applyGeoToInputs();
+        this.applyAddress(d.address);
+
+        const firstLevelPlan = d.levels && d.levels[0] && d.levels[0].floorplan;
+        this.floorplanImage = d.floorplanImage || (firstLevelPlan && firstLevelPlan.path) || null;
+        this.activePlan = null;
+        if (this.floorplanImage) {
+            const initialPage = (firstLevelPlan && firstLevelPlan.path === this.floorplanImage)
+                ? (firstLevelPlan.page || 1)
+                : 1;
+            try {
+                await this.loadFloorplanToCanvas(this.floorplanImage, initialPage);
+                this.activePlan = { path: this.floorplanImage, page: initialPage };
+            } catch (err) {
+                this.showToast('Floor plan could not be reloaded: ' + err.message, 'error');
+            }
+        }
+
+        this.levels = (d.levels || []).map(l => ({ ...l }));
+
+        this.restoreCollection(d.units, 'unit', this.units);
+        this.restoreCollection(d.amenities, 'amenity', this.amenities);
+        this.restoreCollection(d.fixtures, 'fixture', this.fixtures);
+        this.restoreCollection(d.openings, 'opening', this.openings);
+
+        if (this.photoManager && this.projectId && options.loadPhotos !== false) {
+            await this.photoManager.loadSidecar(this.projectId, 'default', true);
+        } else if (this.photoManager) {
+            this.photoManager.clearPhotos();
+        }
+
+        this.renderLevelsList();
+        if (this.levels.length > 0) {
+            await this.selectLevel(this.levels[0]);
+        } else {
+            this.applyLevelVisibility();
+        }
+
+        this.updateCounts();
+        this.resetHistory();
+        this.requestRender();
+    }
+
     async loadProject(projectId) {
         try {
             const response = await fetch(`/api/projects/${projectId}`);
@@ -1497,77 +2095,36 @@ class IMDFBuilder {
                 throw new Error(project.error || `HTTP ${response.status}`);
             }
 
-            const data = project.data || {};
-
-            // Clear current state
-            this.removeVertexHandles();
-            this.canvas.clear();
-            this.levels = [];
-            this.units = [];
-            this.amenities = [];
-            this.fixtures = [];
-            this.openings = [];
-            this.currentLevel = null;
-
-            this.projectId = project.id;
-            document.getElementById('projectName').value = project.name || '';
-            document.getElementById('buildingName').value =
-                (data.building && data.building.name) || 'Building';
-
-            // Georeferencing. Pre-v2 projects only stored a venue point, so seed
-            // the anchor from that and leave the scale uncalibrated.
-            if (data.georeference) {
-                this.geo = new Georeference(data.georeference);
-            } else if (data.venue && Array.isArray(data.venue.coordinates)) {
-                this.geo = new Georeference({
-                    lon: data.venue.coordinates[0],
-                    lat: data.venue.coordinates[1]
-                });
-            } else {
-                this.geo = new Georeference({});
-            }
-            this.applyGeoToInputs();
-            this.applyAddress(data.address);
-
-            // Floor plan
-            this.floorplanImage = data.floorplanImage || null;
-            if (this.floorplanImage) {
-                try {
-                    await this.loadFloorplanToCanvas(this.floorplanImage);
-                } catch (err) {
-                    this.showToast('Floor plan could not be reloaded: ' + err.message, 'error');
-                }
-            }
-
-            // Levels
-            this.levels = (data.levels || []).map(l => ({ ...l }));
-
-            // Items — order matters only for the counts, but all four types must
-            // be restored. The old code dropped fixtures and openings entirely
-            // and rebuilt every unit as a 100x100 box at (100, 100).
-            this.restoreCollection(data.units, 'unit', this.units);
-            this.restoreCollection(data.amenities, 'amenity', this.amenities);
-            this.restoreCollection(data.fixtures, 'fixture', this.fixtures);
-            this.restoreCollection(data.openings, 'opening', this.openings);
-
-            this.renderLevelsList();
-            if (this.levels.length > 0) {
-                // Select the level last, so its visibility filter applies to the
-                // items that were just added.
-                await this.selectLevel(this.levels[0]);
-            } else {
-                this.applyLevelVisibility();
-            }
-
-            this.updateCounts();
-            this.canvas.renderAll();
-            document.getElementById('loadProjectModal').style.display = 'none';
+            await this.applyProjectPayload(project.id, project.name, project.data || {});
+            const modal = document.getElementById('loadProjectModal');
+            if (modal) modal.style.display = 'none';
 
             const restored = this.units.length + this.amenities.length +
                 this.fixtures.length + this.openings.length;
             this.showToast(`Project loaded — ${restored} item${restored === 1 ? '' : 's'} restored`, 'success');
         } catch (error) {
             this.showToast('Error loading project: ' + error.message, 'error');
+        }
+    }
+
+    async handleImportImdfFile(event) {
+        const file = event.target.files && event.target.files[0];
+        if (!file) return;
+        const formData = new FormData();
+        formData.append('archive', file);
+        try {
+            const res = await fetch('/api/import-imdf', { method: 'POST', body: formData });
+            const body = await this.parseJsonResponse(res);
+            if (!res.ok || !body.success || !body.projectData) {
+                throw new Error(body.error || `HTTP ${res.status}`);
+            }
+            await this.applyProjectPayload(null, body.projectData.projectName, body.projectData, { loadPhotos: false });
+            const total = this.units.length + this.amenities.length + this.fixtures.length + this.openings.length;
+            this.showToast(`Imported IMDF archive — ${this.levels.length} level(s), ${total} feature(s)`, 'success');
+        } catch (err) {
+            this.showToast('IMDF import failed: ' + err.message, 'error');
+        } finally {
+            event.target.value = '';
         }
     }
 
@@ -1581,6 +2138,15 @@ class IMDFBuilder {
             this.amenities = [];
             this.fixtures = [];
             this.openings = [];
+            this.photos = [];
+            this.venueId = this.generateUUID();
+            this.venueName = '';
+            this.venueCategory = 'businesscampus';
+            this.buildingId = this.generateUUID();
+            this.buildingCategory = 'unspecified';
+            this.addressId = null;
+            this.addressUnit = null;
+            this.createdAt = null;
             this.currentLevel = null;
             this.projectId = null;
             this.floorplanImage = null;
@@ -1594,10 +2160,139 @@ class IMDFBuilder {
 
             this.renderLevelsList();
             this.updateCounts();
+            if (this.photoManager) {
+                this.photoManager.activeCollection = 'default';
+                this.photoManager.collections = [{ id: 'default', label: 'As-Built (Default)', count: 0 }];
+                this.photoManager.renderCollectionSelect();
+                this.photoManager.renderGallery();
+            }
             this.clearSelection();
-            this.canvas.renderAll();
+            this.resetHistory();
+            this.requestRender();
             this.showToast('New project started', 'info');
         }
+    }
+
+    // ── Undo / Redo Command History ──────────────────────────────
+
+    captureSnapshot() {
+        return {
+            projectData: JSON.parse(JSON.stringify(this.collectProjectData())),
+            photosSidecar: this.photoManager
+                ? JSON.parse(JSON.stringify(this.photoManager.toSidecarGeoJSON()))
+                : null,
+            currentLevelId: this.currentLevel ? this.currentLevel.id : null
+        };
+    }
+
+    resetHistory() {
+        this.historyStack = [this.captureSnapshot()];
+        this.redoStack = [];
+        this.updateHistoryButtons();
+    }
+
+    pushHistory() {
+        if (this._restoringHistory) return;
+        this.historyStack.push(this.captureSnapshot());
+        if (this.historyStack.length > 50) {
+            this.historyStack.shift();
+        }
+        this.redoStack = [];
+        this.updateHistoryButtons();
+    }
+
+    updateHistoryButtons() {
+        if (typeof document === 'undefined') return;
+        const undoBtn = document.getElementById('undoBtn');
+        const redoBtn = document.getElementById('redoBtn');
+        if (undoBtn) undoBtn.disabled = this.historyStack.length <= 1;
+        if (redoBtn) redoBtn.disabled = this.redoStack.length === 0;
+    }
+
+    async restoreSnapshot(snap) {
+        if (!snap || !snap.projectData) return;
+        this._restoringHistory = true;
+        try {
+            const d = snap.projectData;
+            this.removeVertexHandles();
+            if (this.photoManager) this.photoManager.removeHeadingHandle();
+
+            // Remove only IMDF & photo objects while keeping floorplan background intact
+            this.canvas.getObjects().slice().forEach((obj) => {
+                if (obj.imdfData || obj._vertexHandle || obj._photoHeadingHandle) {
+                    this.canvas.remove(obj);
+                }
+            });
+
+            this.units = [];
+            this.amenities = [];
+            this.fixtures = [];
+            this.openings = [];
+            this.photos = [];
+            this.levels = (d.levels || []).map((l) => ({ ...l }));
+            this.geo = new Georeference(d.georeference || {});
+            this.applyGeoToInputs();
+
+            this.restoreCollection(d.units, 'unit', this.units);
+            this.restoreCollection(d.amenities, 'amenity', this.amenities);
+            this.restoreCollection(d.fixtures, 'fixture', this.fixtures);
+            this.restoreCollection(d.openings, 'opening', this.openings);
+
+            if (this.photoManager && snap.photosSidecar) {
+                this.photoManager.importSidecarGeoJSON(snap.photosSidecar);
+            }
+
+            const targetLevel = this.levels.find((l) => l.id === snap.currentLevelId) || this.levels[0] || null;
+            this.renderLevelsList();
+            if (targetLevel) {
+                await this.selectLevel(targetLevel);
+            } else {
+                this.currentLevel = null;
+                this.applyLevelVisibility();
+            }
+            this.clearSelection();
+            this.updateCounts();
+            this.requestRender();
+        } finally {
+            this._restoringHistory = false;
+            this.updateHistoryButtons();
+        }
+    }
+
+    async undo() {
+        if (this.historyStack.length <= 1) return false;
+        const current = this.historyStack.pop();
+        this.redoStack.push(current);
+        const prev = this.historyStack[this.historyStack.length - 1];
+        await this.restoreSnapshot(prev);
+        return true;
+    }
+
+    async redo() {
+        if (this.redoStack.length === 0) return false;
+        const next = this.redoStack.pop();
+        this.historyStack.push(next);
+        await this.restoreSnapshot(next);
+        return true;
+    }
+
+    ringSelfIntersects(pts) {
+        if (!pts || pts.length < 4) return false;
+        const ccw = (A, B, C) => (C.y - A.y) * (B.x - A.x) > (B.y - A.y) * (C.x - A.x);
+        const segIntersect = (A, B, C, D) =>
+            ccw(A, C, D) !== ccw(B, C, D) && ccw(A, B, C) !== ccw(A, B, D);
+        const n = pts.length;
+        for (let i = 0; i < n; i++) {
+            const a1 = pts[i];
+            const a2 = pts[(i + 1) % n];
+            for (let j = i + 2; j < n; j++) {
+                if (i === 0 && j === n - 1) continue; // adjacent wraparound edges share pts[0]
+                const b1 = pts[j];
+                const b2 = pts[(j + 1) % n];
+                if (segIntersect(a1, a2, b1, b2)) return true;
+            }
+        }
+        return false;
     }
 
     // Warn about anything that would make Microsoft Places reject the upload.
@@ -1619,6 +2314,13 @@ class IMDFBuilder {
         if (orphans > 0) {
             warnings.push(`${orphans} unit${orphans === 1 ? '' : 's'} reference a level that no longer exists`);
         }
+        const selfIntersecting = this.units.filter((u) => {
+            if (!u.fabricObject || u.fabricObject.type !== 'polygon') return false;
+            return this.ringSelfIntersects(this.polygonCanvasPoints(u.fabricObject));
+        }).length;
+        if (selfIntersecting > 0) {
+            warnings.push(`${selfIntersecting} unit polygon${selfIntersecting === 1 ? '' : 's'} have self-intersecting walls`);
+        }
         return warnings;
     }
 
@@ -1637,16 +2339,8 @@ class IMDFBuilder {
 
         const projectData = {
             language: 'en',
-            venue: {
-                id: this.generateUUID(),
-                name: saved.projectName,
-                category: 'businesscampus',
-                coordinates: saved.venue.coordinates
-            },
-            building: {
-                id: this.generateUUID(),
-                name: saved.building.name
-            },
+            venue: saved.venue,
+            building: saved.building,
             address: saved.address,
             levels: saved.levels,
             units: saved.units.filter(u => u.coordinates),
@@ -1688,30 +2382,28 @@ class IMDFBuilder {
     showVertexHandles(polygon) {
         this.removeVertexHandles();
 
-        // Disable the polygon's own transform controls while editing vertices
+        // Disable the polygon's own transform controls and bitmap cache while actively editing vertices
         polygon.set({
             hasControls: false,
             hasBorders: false,
             lockMovementX: true,
-            lockMovementY: true
+            lockMovementY: true,
+            objectCaching: false
         });
-        this.canvas.renderAll();
+        this.requestRender();
 
-        const points = polygon.points;
-        if (!points) return;
+        const worldPoints = this.polygonCanvasPoints(polygon);
+        if (!worldPoints.length) return;
 
-        // pathOffset is the polygon's internal origin used by Fabric
-        const ox = polygon.pathOffset ? polygon.pathOffset.x : 0;
-        const oy = polygon.pathOffset ? polygon.pathOffset.y : 0;
-
-        this.vertexHandles = points.map((pt, i) => {
+        const zoom = this.canvas.getZoom() || 1;
+        this.vertexHandles = worldPoints.map((pt, i) => {
             const handle = new fabric.Circle({
-                left: polygon.left + pt.x - ox,
-                top: polygon.top + pt.y - oy,
-                radius: Math.max(2, 6 / this.canvas.getZoom()),
+                left: pt.x,
+                top: pt.y,
+                radius: Math.max(2, 6 / zoom),
                 fill: '#ff5c00',
                 stroke: '#ffffff',
-                strokeWidth: 2,
+                strokeWidth: Math.max(1, 2 / zoom),
                 originX: 'center',
                 originY: 'center',
                 hasControls: false,
@@ -1726,7 +2418,7 @@ class IMDFBuilder {
             return handle;
         });
 
-        this.canvas.renderAll();
+        this.requestRender();
     }
 
     removeVertexHandles() {
@@ -1734,42 +2426,53 @@ class IMDFBuilder {
         this.vertexHandles.forEach(h => this.canvas.remove(h));
         this.vertexHandles = null;
 
-        // Re-enable transform controls on the previously-edited polygon
+        // Re-enable transform controls and bitmap cache on the previously-edited polygon
         if (this.selectedObject && this.selectedObject.type === 'polygon') {
             this.selectedObject.set({
                 hasControls: true,
                 hasBorders: true,
                 lockMovementX: false,
-                lockMovementY: false
+                lockMovementY: false,
+                objectCaching: true,
+                dirty: true
             });
-            this.canvas.renderAll();
+            this.requestRender();
         }
     }
 
-    updatePolygonVertex(handle) {
+    updatePolygonVertex(handle, shiftKey = false) {
         const polygon = handle._polygon;
         const i = handle._vertexIndex;
         if (!polygon || i === undefined) return;
 
-        const ox = polygon.pathOffset ? polygon.pathOffset.x : 0;
-        const oy = polygon.pathOffset ? polygon.pathOffset.y : 0;
+        const worldPoints = this.polygonCanvasPoints(polygon);
+        const prevIdx = (i - 1 + worldPoints.length) % worldPoints.length;
+        const anchorPt = worldPoints[prevIdx] || null;
 
-        // Snap to edge if enabled
+        // Topological + Shift-45° + O(1) edge snap, excluding the polygon being reshaped
         const raw = { x: handle.left, y: handle.top };
-        const snapped = this.snapEnabled ? this.snapToEdge(raw) : raw;
+        const snapped = this.resolveDrawPoint(raw, anchorPt, shiftKey, polygon);
 
         // Move handle to snapped position
         handle.set({ left: snapped.x, top: snapped.y });
 
-        // Update the polygon's point — coords are relative to polygon.left/top minus pathOffset
-        polygon.points[i] = {
-            x: snapped.x - polygon.left + ox,
-            y: snapped.y - polygon.top + oy
-        };
+        // Map world-space snapped point back into polygon-local vertex space
+        const ox = polygon.pathOffset ? polygon.pathOffset.x : 0;
+        const oy = polygon.pathOffset ? polygon.pathOffset.y : 0;
+        if (typeof polygon.calcTransformMatrix === 'function' && fabric.util && typeof fabric.util.invertTransform === 'function') {
+            const inv = fabric.util.invertTransform(polygon.calcTransformMatrix());
+            const local = fabric.util.transformPoint(new fabric.Point(snapped.x, snapped.y), inv);
+            polygon.points[i] = { x: local.x + ox, y: local.y + oy };
+        } else {
+            polygon.points[i] = {
+                x: snapped.x - polygon.left + ox,
+                y: snapped.y - polygon.top + oy
+            };
+        }
 
         // Force Fabric to recompute the polygon geometry
         polygon.set({ dirty: true });
-        this.canvas.renderAll();
+        this.requestRender();
     }
 
     // ── Toast notification helper ────────────────────────────────
@@ -2028,56 +2731,76 @@ class IMDFBuilder {
         return points.map(p => this.geo.toLonLat(p.x, p.y));
     }
 
-    // ── Canvas state for save/load ────────────────────────────────
-    // Issue #12: saved projects only kept the projected IMDF coordinates, which
-    // are not enough to put a shape back on the canvas. This block is.
-    captureCanvasState(obj) {
-        if (!obj) return null;
-        const base = {
-            type: obj.type,
-            left: obj.left,
-            top: obj.top,
-            angle: obj.angle || 0,
-            scaleX: obj.scaleX || 1,
-            scaleY: obj.scaleY || 1,
-            originX: obj.originX,
-            originY: obj.originY
-        };
-
-        if (obj.type === 'polygon' && obj.points) {
-            base.points = obj.points.map(p => ({ x: p.x, y: p.y }));
-            base.pathOffset = obj.pathOffset ? { x: obj.pathOffset.x, y: obj.pathOffset.y } : null;
-        } else if (obj.type === 'line') {
-            const pts = this.lineCanvasPoints(obj);
-            base.x1 = pts[0].x; base.y1 = pts[0].y;
-            base.x2 = pts[1].x; base.y2 = pts[1].y;
-        } else if (obj.type === 'circle') {
-            base.radius = obj.radius;
-        } else {
-            base.width = obj.width;
-            base.height = obj.height;
-        }
-
-        return base;
-    }
-
     updateCounts() {
-        document.getElementById('levelCount').textContent = this.levels.length;
-        document.getElementById('unitCount').textContent = this.units.length;
-        document.getElementById('amenityCount').textContent = this.amenities.length;
-        document.getElementById('fixtureCount').textContent = this.fixtures.length;
-        document.getElementById('openingCount').textContent = this.openings.length;
+        const set = (id, val) => { const el = document.getElementById(id); if (el) el.textContent = val; };
+        set('levelCount', this.levels.length);
+        set('unitCount', this.units.length);
+        set('amenityCount', this.amenities.length);
+        set('fixtureCount', this.fixtures.length);
+        set('openingCount', this.openings.length);
+        set('photoCount', (this.photos || []).length);
     }
 
     updateCanvasInfo(text) {
-        document.getElementById('canvasInfo').textContent = text;
+        const el = document.getElementById('canvasInfo');
+        if (el) el.textContent = text;
     }
 }
 
-// Saved-project schema. v1 stored only projected IMDF coordinates, which were
-// not enough to redraw anything (issue #12); v2 also stores canvas geometry
-// and the georeference.
-IMDFBuilder.SCHEMA_VERSION = 2;
+// Schema v3: IMDF WGS84 coordinates + native floorplan pixel georeferencing are
+// the canonical persisted truth; viewport camera fits the 1:1 world-space plan.
+IMDFBuilder.SCHEMA_VERSION = 3;
+
+IMDFBuilder.CATEGORIES_BY_TYPE = {
+    unit: [
+        { value: 'room', label: 'Room' },
+        { value: 'office', label: 'Office' },
+        { value: 'conferenceroom', label: 'Conference Room' },
+        { value: 'terrace', label: 'Terrace / Balcony' },
+        { value: 'patio', label: 'Patio' },
+        { value: 'lounge', label: 'Lounge / Living' },
+        { value: 'kitchen', label: 'Kitchen' },
+        { value: 'bedroom', label: 'Bedroom' },
+        { value: 'walkway', label: 'Walkway / Corridor' },
+        { value: 'hallway', label: 'Hallway' },
+        { value: 'lobby', label: 'Lobby / Foyer' },
+        { value: 'restroom', label: 'Restroom / Bath' },
+        { value: 'restroom.unisex', label: 'Restroom (Unisex)' },
+        { value: 'stairs', label: 'Stairs' },
+        { value: 'elevator', label: 'Elevator' },
+        { value: 'storage', label: 'Storage / Closet' },
+        { value: 'nonpublic', label: 'Non-Public' },
+        { value: 'unspecified', label: 'Unspecified' }
+    ],
+    amenity: [
+        { value: 'seating', label: 'Seating / Desk' },
+        { value: 'eatingdrinking', label: 'Dining / Refreshments' },
+        { value: 'restroom', label: 'Restroom' },
+        { value: 'elevator', label: 'Elevator' },
+        { value: 'stairs', label: 'Stairs' },
+        { value: 'reception.desk', label: 'Reception Desk' },
+        { value: 'wifi', label: 'Wi-Fi' },
+        { value: 'parking', label: 'Parking' },
+        { value: 'unspecified', label: 'Unspecified' }
+    ],
+    fixture: [
+        { value: 'wall', label: 'Wall / Partition' },
+        { value: 'furniture', label: 'Furniture' },
+        { value: 'desk', label: 'Desk / Counter' },
+        { value: 'stairs', label: 'Staircase' },
+        { value: 'vegetation', label: 'Planter / Vegetation' },
+        { value: 'water', label: 'Water Feature / Plumbing' },
+        { value: 'unspecified', label: 'Unspecified' }
+    ],
+    opening: [
+        { value: 'pedestrian', label: 'Pedestrian Door' },
+        { value: 'pedestrian.principal', label: 'Main Entrance Door' },
+        { value: 'emergencyexit', label: 'Emergency Exit' },
+        { value: 'service', label: 'Service Opening' },
+        { value: 'door', label: 'Door (Generic)' },
+        { value: 'unspecified', label: 'Unspecified' }
+    ]
+};
 
 // Initialize the application
 let app;

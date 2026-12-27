@@ -1,0 +1,138 @@
+{
+  "schemaVersion": 1,
+  "timestamp": "2026-12-27T19:20:54.465Z",
+  "projectId": "two-story-apartment",
+  "collectionId": "concept-4-jamaican-beach-hotel",
+  "api": {
+    "listProjects": {
+      "status": 200,
+      "coldMs": 6.477,
+      "warmMeanMs": 0.317,
+      "warmP50Ms": 0.27,
+      "warmP95Ms": 0.543,
+      "wireBytes": 303,
+      "decodedBytes": 303,
+      "contentEncoding": "identity"
+    },
+    "loadProject": {
+      "status": 200,
+      "coldMs": 0.551,
+      "warmMeanMs": 0.456,
+      "warmP50Ms": 0.449,
+      "warmP95Ms": 0.551,
+      "wireBytes": 2141,
+      "decodedBytes": 14293,
+      "contentEncoding": "gzip"
+    },
+    "listCollections": {
+      "status": 200,
+      "coldMs": 0.908,
+      "warmMeanMs": 0.271,
+      "warmP50Ms": 0.262,
+      "warmP95Ms": 0.323,
+      "wireBytes": 589,
+      "decodedBytes": 589,
+      "contentEncoding": "identity"
+    },
+    "loadCollection": {
+      "status": 200,
+      "coldMs": 0.7,
+      "warmMeanMs": 0.368,
+      "warmP50Ms": 0.353,
+      "warmP95Ms": 0.426,
+      "wireBytes": 3187,
+      "decodedBytes": 14865,
+      "contentEncoding": "gzip"
+    },
+    "generateImdfZip": {
+      "status": 200,
+      "coldMs": 10.728,
+      "warmMeanMs": 2.751,
+      "warmP50Ms": 2.686,
+      "warmP95Ms": 3.237,
+      "wireBytes": 6944,
+      "decodedBytes": 6944,
+      "contentEncoding": "identity"
+    }
+  },
+  "media": {
+    "cacheControlHeader": "public, max-age=31536000, immutable",
+    "initialGalleryCount": 11,
+    "initialGalleryThumbBytes": 119370,
+    "uniqueThumbCount": 80,
+    "allCollectionsThumbBytes": 676242,
+    "sampleLightboxViewBytes": 218576
+  },
+  "browser": {
+    "skipped": false,
+    "initialPageLoadMs": 622.009,
+    "scriptTransferBytes": 484491,
+    "eagerScripts": [
+      {
+        "url": "/js/geo.js",
+        "bytes": 10361
+      },
+      {
+        "url": "/js/snap-worker.js",
+        "bytes": 5371
+      },
+      {
+        "url": "/js/photos.js",
+        "bytes": 42581
+      },
+      {
+        "url": "/js/app.js",
+        "bytes": 110240
+      },
+      {
+        "url": "/lib/fabric.min.js",
+        "bytes": 315938
+      }
+    ],
+    "loadProjectMs": 107.9,
+    "switchCollectionMs": 12.3,
+    "snapToEdge200Moves": {
+      "totalMs": 0.1,
+      "meanMs": 0,
+      "p50Ms": 0,
+      "p95Ms": 0,
+      "maxMs": 0.1,
+      "getImageDataCalls": 0,
+      "over16MsCount": 0
+    },
+    "galleryHover50Cycles": {
+      "totalMs": 3.5,
+      "meanMs": 0.07,
+      "p50Ms": 0.1,
+      "p95Ms": 0.2,
+      "maxMs": 0.4,
+      "canvasAddCount": 0,
+      "syncRenderAllCount": 0
+    },
+    "levelSwitch10Cycles": {
+      "totalMs": 42.3,
+      "meanMs": 4.23,
+      "p50Ms": 0.2,
+      "p95Ms": 39.8,
+      "maxMs": 39.8,
+      "fromUrlCalls": 1,
+      "imageRequests": 1
+    },
+    "viewportResize20Cycles": {
+      "totalMs": 0.6,
+      "meanMs": 0.03,
+      "p50Ms": 0,
+      "p95Ms": 0.1,
+      "maxMs": 0.5,
+      "buildSnapCalls": 0
+    },
+    "vmSnap200Moves": {
+      "totalMs": 0.231,
+      "meanMs": 0.001,
+      "p50Ms": 0.001,
+      "p95Ms": 0.001,
+      "maxMs": 0.106,
+      "getImageDataCalls": 0
+    }
+  }
+}
