@@ -6,7 +6,9 @@
   "scripts": {
     "start": "node server.js",
     "dev": "node server.js",
-    "test": "node --test test/*.test.js"
+    "test": "node --test test/*.test.js",
+    "profile": "IMDF_BENCH=1 node scripts/profile-bench.js",
+    "profile:compare": "IMDF_BENCH=1 node scripts/profile-bench.js --out benchmarks/after.json --compare benchmarks/baseline.json --report benchmarks/REPORT.md --assert-improvements"
   },
   "keywords": [
     "imdf",
@@ -16,9 +18,15 @@
   "author": "",
   "license": "MIT",
   "dependencies": {
+    "adm-zip": "^0.6.1",
     "archiver": "^6.0.1",
+    "compression": "^1.8.2",
     "express": "^4.22.3",
     "express-rate-limit": "^8.7.1",
-    "multer": "^2.4.0"
+    "multer": "^2.4.0",
+    "sharp": "^0.35.6"
+  },
+  "devDependencies": {
+    "playwright-core": "^1.66.1"
   }
 }

@@ -905,6 +905,11 @@ dialog.photo-lightbox::backdrop {
     display: block;
 }
 
+.photo-dlg-body img[hidden],
+.photo-dlg-stage [hidden] {
+    display: none !important;
+}
+
 .photo-dlg-nav {
     position: absolute;
     top: 50%;
@@ -940,4 +945,134 @@ dialog.photo-lightbox::backdrop {
     font-size: 11px;
     color: var(--text-muted);
     word-break: break-all;
+}
+
+.photo-dlg-concepts {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+    padding: 8px 16px;
+    border-bottom: 1px solid var(--border);
+    background: var(--surface-2);
+}
+
+.photo-dlg-concepts:empty {
+    display: none;
+}
+
+.photo-dlg-stage {
+    position: relative;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    max-width: 100%;
+    max-height: 68dvh;
+    --wipe: 50%;
+}
+
+.photo-dlg-ref-overlay {
+    position: absolute;
+    inset: 0;
+    width: 100%;
+    height: 100%;
+    object-fit: contain;
+    clip-path: inset(0 calc(100% - var(--wipe, 50%)) 0 0);
+    pointer-events: none;
+}
+
+.photo-dlg-wipe-divider {
+    position: absolute;
+    top: 0;
+    bottom: 0;
+    left: var(--wipe, 50%);
+    width: 2px;
+    background: #ffffff;
+    box-shadow: 0 0 6px rgba(0, 0, 0, 0.8);
+    pointer-events: none;
+}
+
+.photo-dlg-wipe-range {
+    position: absolute;
+    inset: 0;
+    width: 100%;
+    height: 100%;
+    margin: 0;
+    opacity: 0;
+    cursor: ew-resize;
+}
+
+.unit-metrics-badge {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+    margin: 6px 0 10px;
+    padding: 7px 9px;
+    border-radius: 6px;
+    background: var(--surface-2);
+    border: 1px solid var(--border-soft);
+    font-size: 12px;
+    font-weight: 600;
+}
+
+.design-finishes-card {
+    margin-top: 12px;
+    padding: 10px;
+    border-radius: 8px;
+    border: 1px solid var(--border);
+    background: var(--surface-2);
+    font-size: 12px;
+}
+
+.design-finishes-card h3 {
+    font-size: 12.5px;
+    margin-bottom: 6px;
+    color: var(--accent);
+}
+
+.design-finishes-notes {
+    font-size: 11.5px;
+    line-height: 1.38;
+    color: var(--text-muted);
+    margin-bottom: 8px;
+}
+
+.design-swatch-list {
+    display: grid;
+    gap: 5px;
+}
+
+.design-swatch-row {
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    font-size: 11.5px;
+}
+
+.design-swatch-chip {
+    width: 16px;
+    height: 16px;
+    border-radius: 4px;
+    border: 1px solid rgba(128, 128, 128, 0.45);
+    flex-shrink: 0;
+}
+
+.design-swatch-surface {
+    font-weight: 600;
+    text-transform: capitalize;
+    min-width: 68px;
+}
+
+.canvas-controls .btn-sm {
+    background: var(--surface-2);
+    color: var(--text);
+    border: 1px solid var(--border);
+}
+
+.canvas-controls .btn-sm:hover:not(:disabled) {
+    background: var(--border-soft);
+}
+
+.canvas-controls .btn-sm:disabled {
+    opacity: 0.48;
+    cursor: not-allowed;
 }

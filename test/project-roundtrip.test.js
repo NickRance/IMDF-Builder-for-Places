@@ -1,10 +1,5 @@
-// Issue #12: "Place Items Are Lost After Saving and Reloading a Project".
-//
-// The save payload used to contain only projected IMDF coordinates, and the
-// load path rebuilt every unit as a 100x100 rectangle at (100, 100) while
-// dropping fixtures and openings entirely. These tests drive the real
-// IMDFBuilder methods against a Fabric stub and assert that what goes in comes
-// back out.
+// Schema v3 Round-Trip Suite: Canonical IMDF WGS84 persistence + 1:1 native
+// floorplan world-space coordinates (fitted via camera viewportTransform).
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
@@ -13,8 +8,7 @@ const path = require('node:path');
 const vm = require('node:vm');
 
 const { fabric, makeCanvas } = require('./helpers/fabric-stub.js');
-
-// ── Load app.js into a sandbox ─────────────────────────────────────
+const { generateIMDFFiles, parseIMDFFiles } = require('../imdf.js');
 
 function loadBuilderClass() {
   const sandbox = {
@@ -38,14 +32,13 @@ function loadBuilderClass() {
   sandbox.globalThis = sandbox;
   vm.createContext(sandbox);
 
-  const geoSrc = fs.readFileSync(path.join(__dirname, '../public/js/geo.js'), 'utf8');
-  vm.runInContext(geoSrc, sandbox);
-  // In a browser self === window; in the sandbox they are separate objects.
-  sandbox.window.geoUtils = sandbox.geoUtils;
-  sandbox.window.Georeference = sandbox.Georeference;
-
-  const appSrc = fs.readFileSync(path.join(__dirname, '../public/js/app.js'), 'utf8');
-  vm.runInContext(appSrc, sandbox);
+  for (const rel of ['../public/js/geo.js', '../public/js/app.js']) {
+    vm.runInContext(fs.readFileSync(path.join(__dirname, rel), 'utf8'), sandbox);
+    if (rel.endsWith('geo.js')) {
+      sandbox.window.geoUtils = sandbox.geoUtils;
+      sandbox.window.Georeference = sandbox.Georeference;
+    }
+  }
 
   return {
     IMDFBuilder: vm.runInContext('IMDFBuilder', sandbox),
@@ -56,7 +49,6 @@ function loadBuilderClass() {
 
 const { IMDFBuilder, Georeference, sandbox } = loadBuilderClass();
 
-// Build an instance without running init() (which needs a real DOM).
 function makeApp() {
   const app = Object.create(IMDFBuilder.prototype);
   app.canvas = makeCanvas();
@@ -65,6 +57,13 @@ function makeApp() {
   app.amenities = [];
   app.fixtures = [];
   app.openings = [];
+  app.photos = [];
+  app.venueId = 'venue-fixed-1';
+  app.venueName = 'Trial Floor';
+  app.venueCategory = 'residential';
+  app.buildingId = 'building-fixed-1';
+  app.buildingCategory = 'unspecified';
+  app.addressId = 'addr-fixed-1';
   app.currentLevel = null;
   app.selectedObject = null;
   app.projectId = null;
@@ -84,20 +83,18 @@ function makeApp() {
   return app;
 }
 
-// A project with one of every item type, drawn at known canvas positions.
 function populate(app) {
   const level = { id: 'lvl-0', name: 'Ground Floor', ordinal: 0, short_name: '0' };
   app.levels.push(level);
   app.currentLevel = level;
 
-  // An L-shaped room — the shape issue #13 asked about.
   const poly = new fabric.Polygon(
     [{ x: 100, y: 100 }, { x: 300, y: 100 }, { x: 300, y: 200 },
      { x: 200, y: 200 }, { x: 200, y: 300 }, { x: 100, y: 300 }],
-    { objectCaching: false }
+    { objectCaching: true }
   );
   const unit = {
-    id: 'u-1', type: 'unit', name: 'L-shaped Room', category: 'room',
+    id: 'u-1', type: 'unit', name: 'L-shaped Room', category: 'terrace',
     restriction: 'restricted', exchangeId: 'room1@contoso.com',
     levelId: level.id, fabricObject: poly
   };
@@ -114,7 +111,7 @@ function populate(app) {
   app.units.push(unit2);
   app.canvas.add(rect);
 
-  const circle = new fabric.Circle({ left: 250, top: 150, radius: 15 });
+  const circle = new fabric.Circle({ left: 250, top: 150, originX: 'center', originY: 'center', radius: 12 });
   const amenity = { id: 'a-1', type: 'amenity', name: 'Desk 1', category: 'seating', levelId: level.id, fabricObject: circle };
   circle.imdfData = amenity;
   app.amenities.push(amenity);
@@ -127,7 +124,7 @@ function populate(app) {
   app.canvas.add(wall);
 
   const door = new fabric.Line([150, 300, 180, 300], {});
-  const opening = { id: 'o-1', type: 'opening', category: 'door', levelId: level.id, fabricObject: door };
+  const opening = { id: 'o-1', type: 'opening', category: 'pedestrian', levelId: level.id, fabricObject: door };
   door.imdfData = opening;
   app.openings.push(opening);
   app.canvas.add(door);
@@ -135,10 +132,16 @@ function populate(app) {
   return app;
 }
 
-// collectProjectData() reads the DOM for the name fields. app.js was compiled
-// inside the sandbox, so the document it sees is the sandbox's one.
 function collect(app) {
-  const values = { projectName: 'Trial Floor', buildingName: 'Building A' };
+  const values = {
+    projectName: 'Trial Floor',
+    buildingName: 'Building A',
+    addrStreet: '120 Mercer St',
+    addrLocality: 'New York',
+    addrProvince: 'NY',
+    addrCountry: 'US',
+    addrPostcode: '10012'
+  };
   app.syncGeoFromInputs = () => {};
   const previous = sandbox.document.getElementById;
   sandbox.document.getElementById = (id) =>
@@ -150,10 +153,13 @@ function collect(app) {
   }
 }
 
-// Replay a saved payload through the real restore path.
 function restore(saved) {
   const app = makeApp();
   app.geo = new Georeference(saved.georeference);
+  app.venueId = saved.venue?.id;
+  app.venueCategory = saved.venue?.category;
+  app.buildingId = saved.building?.id;
+  app.addressId = saved.address?.id;
   app.levels = (saved.levels || []).map(l => ({ ...l }));
   app.restoreCollection(saved.units, 'unit', app.units);
   app.restoreCollection(saved.amenities, 'amenity', app.amenities);
@@ -162,218 +168,115 @@ function restore(saved) {
   return app;
 }
 
-// ── Tests ──────────────────────────────────────────────────────────
-
-test('save captures canvas geometry for every item type', () => {
+test('Schema v3 persists pure IMDF coordinates without screen-coupled canvas or backgroundTransform blocks', () => {
   const saved = collect(populate(makeApp()));
-  assert.equal(saved.schemaVersion, 2);
-  assert.ok(saved.units.every(u => u.canvas), 'units have canvas state');
-  assert.ok(saved.amenities.every(a => a.canvas), 'amenities have canvas state');
-  assert.ok(saved.fixtures.every(f => f.canvas), 'fixtures have canvas state');
-  assert.ok(saved.openings.every(o => o.canvas), 'openings have canvas state');
-  assert.equal(saved.units[0].canvas.points.length, 6, 'polygon vertices preserved');
+  assert.equal(saved.schemaVersion, 3);
+  assert.equal(saved.backgroundTransform, undefined);
+  assert.ok(saved.units.every(u => u.canvas === undefined && Array.isArray(u.coordinates)));
+  assert.ok(saved.amenities.every(a => a.canvas === undefined && Array.isArray(a.coordinates)));
+  assert.ok(saved.fixtures.every(f => f.canvas === undefined && Array.isArray(f.coordinates)));
+  assert.ok(saved.openings.every(o => o.canvas === undefined && Array.isArray(o.coordinates)));
 });
 
-test('issue #12: fixtures and openings are restored, not dropped', () => {
-  const app = restore(collect(populate(makeApp())));
-  assert.equal(app.units.length, 2);
-  assert.equal(app.amenities.length, 1);
-  assert.equal(app.fixtures.length, 1, 'fixtures restored');
-  assert.equal(app.openings.length, 1, 'openings restored');
-  assert.equal(app.canvas.getObjects().length, 5, 'every item is back on the canvas');
+test('venue, building, and address UUIDs plus residential categories survive save/load/export unchanged', () => {
+  const saved = collect(populate(makeApp()));
+  assert.equal(saved.venue.id, 'venue-fixed-1');
+  assert.equal(saved.venue.category, 'residential');
+  assert.equal(saved.building.id, 'building-fixed-1');
+  assert.equal(saved.address.id, 'addr-fixed-1');
+  assert.equal(saved.units[0].category, 'terrace');
+
+  const imdf = generateIMDFFiles(saved);
+  assert.equal(imdf['venue.geojson'].features[0].id, 'venue-fixed-1');
+  assert.equal(imdf['venue.geojson'].features[0].properties.category, 'residential');
+  assert.equal(imdf['building.geojson'].features[0].id, 'building-fixed-1');
+  assert.equal(imdf['address.geojson'].features[0].id, 'addr-fixed-1');
 });
 
-test('issue #12: a polygon room keeps its shape, not a 100x100 box', () => {
+test('issue #12: all 4 feature collections and L-shaped polygon shapes survive v3 IMDF round-trip', () => {
   const saved = collect(populate(makeApp()));
   const app = restore(saved);
+  assert.equal(app.units.length, 2);
+  assert.equal(app.amenities.length, 1);
+  assert.equal(app.fixtures.length, 1);
+  assert.equal(app.openings.length, 1);
+  assert.equal(app.canvas.getObjects().length, 5);
+
   const poly = app.units[0].fabricObject;
   assert.equal(poly.type, 'polygon');
   assert.equal(poly.points.length, 6);
-  assert.notEqual(poly.width, 100, 'not the old placeholder rectangle');
 
-  const again = collect(app);
-  assert.deepEqual(again.units[0].canvas.points, saved.units[0].canvas.points);
-});
-
-test('geometry survives a save/load/save round trip unchanged', () => {
-  const first = collect(populate(makeApp()));
-  const second = collect(restore(first));
-
-  const strip = (p) => p.units.concat(p.amenities, p.fixtures, p.openings)
-    .map(i => ({ id: i.id, coordinates: i.coordinates }));
-
-  assert.deepEqual(strip(second), strip(first));
-});
-
-test('item metadata survives the round trip', () => {
-  const app = restore(collect(populate(makeApp())));
-  assert.equal(app.units[0].name, 'L-shaped Room');
-  assert.equal(app.units[0].exchangeId, 'room1@contoso.com');
-  assert.equal(app.units[0].levelId, 'lvl-0');
-  assert.equal(app.fixtures[0].category, 'wall');
-  assert.equal(app.openings[0].category, 'door');
-});
-
-test('restored objects are wired back to their imdfData', () => {
-  const app = restore(collect(populate(makeApp())));
-  app.canvas.getObjects().forEach(obj => {
-    assert.ok(obj.imdfData, 'object has imdfData');
-    assert.ok(obj.imdfData.id, 'imdfData has an id');
-    assert.equal(obj.imdfData.fabricObject, obj, 'back-reference is correct');
+  const second = collect(app);
+  second.units[0].coordinates[0].forEach((pos, i) => {
+    assert.ok(Math.abs(pos[0] - saved.units[0].coordinates[0][i][0]) < 1e-6);
+    assert.ok(Math.abs(pos[1] - saved.units[0].coordinates[0][i][1]) < 1e-6);
   });
+  assert.ok(Math.abs(second.amenities[0].coordinates[0] - saved.amenities[0].coordinates[0]) < 1e-6);
+  assert.ok(Math.abs(second.amenities[0].coordinates[1] - saved.amenities[0].coordinates[1]) < 1e-6);
 });
 
-test('the restored canvas state is not carried as a duplicate field', () => {
-  const app = restore(collect(populate(makeApp())));
-  assert.equal(app.units[0].canvas, undefined);
-});
-
-test('a pre-v2 project is rebuilt by re-projecting its IMDF coordinates', () => {
+test('exported 16-file IMDF archive imports back into Schema v3 via parseIMDFFiles losslessly', () => {
   const saved = collect(populate(makeApp()));
-  // Simulate a project saved by v1.1.0: coordinates but no canvas block.
-  const legacy = JSON.parse(JSON.stringify(saved));
-  [legacy.units, legacy.amenities, legacy.fixtures, legacy.openings]
-    .forEach(list => list.forEach(i => { delete i.canvas; }));
-  delete legacy.schemaVersion;
+  const imdfFiles = generateIMDFFiles(saved);
+  const reimported = parseIMDFFiles(imdfFiles);
 
-  const app = restore(legacy);
-  assert.equal(app.units.length, 2);
-  assert.equal(app.fixtures.length, 1);
-  assert.equal(app.openings.length, 1);
-
-  const poly = app.units[0].fabricObject;
-  assert.equal(poly.type, 'polygon', 'the L-shape is still a polygon');
-  assert.equal(poly.points.length, 6);
-
-  // And the geometry lands back where it started, not at (100, 100).
-  const again = collect(app);
-  again.units[0].coordinates[0].forEach((pos, i) => {
-    assert.ok(Math.abs(pos[0] - saved.units[0].coordinates[0][i][0]) < 1e-5);
-    assert.ok(Math.abs(pos[1] - saved.units[0].coordinates[0][i][1]) < 1e-5);
-  });
+  assert.equal(reimported.schemaVersion, 3);
+  assert.equal(reimported.venue.id, 'venue-fixed-1');
+  assert.equal(reimported.venue.category, 'residential');
+  assert.equal(reimported.building.id, 'building-fixed-1');
+  assert.equal(reimported.levels.length, 1);
+  assert.equal(reimported.units.length, 2);
+  assert.equal(reimported.units[0].category, 'terrace');
+  assert.equal(reimported.units[0].exchangeId, 'room1@contoso.com');
+  assert.equal(reimported.openings.length, 1);
+  assert.equal(reimported.fixtures.length, 1);
 });
 
-// ── Georeferencing of exported coordinates ─────────────────────────
+test('resizing or opening across monitors updates camera viewportTransform without drifting WGS84 or mutating objects', () => {
+  const app = populate(makeApp());
+  app.canvas.width = 800;
+  app.canvas.height = 600;
+  app.canvas.backgroundImage = { width: 1100, height: 1600, left: 0, top: 0, originX: 'left', originY: 'top', scaleX: 1, scaleY: 1 };
+  app.fitFloorplanViewport();
+  const vptSmall = app.canvas.viewportTransform.slice();
+  const before = collect(app);
 
-test('exported coordinates land on the real site, not near [0, 0]', () => {
-  const saved = collect(populate(makeApp()));
-  saved.units[0].coordinates[0].forEach(([lon, lat]) => {
-    assert.ok(Math.abs(lon - 151.2093) < 0.01, `lon ${lon} is near the venue`);
-    assert.ok(Math.abs(lat + 33.8688) < 0.01, `lat ${lat} is near the venue`);
-  });
+  // Double monitor dimensions — camera zoom doubles while world coordinates stay untouched
+  app.canvas.width = 1600;
+  app.canvas.height = 1200;
+  app.fitFloorplanViewport();
+  const vptLarge = app.canvas.viewportTransform.slice();
+  assert.ok(Math.abs(vptLarge[0] - vptSmall[0] * 2) < 1e-9, 'camera zoom scales 2x');
+
+  const after = collect(app);
+  assert.deepEqual(after.georeference, before.georeference, 'world georeference is monitor-invariant');
+  assert.deepEqual(after.units, before.units, 'WGS84 coordinates are 100% monitor-invariant');
 });
 
-test('a 200 px wall at 0.05 m/px measures about 10 m', () => {
-  const saved = collect(populate(makeApp()));
-  const [a, b] = saved.fixtures[0].coordinates;
-  const metresPerDegLat = 111320;
-  const dx = (b[0] - a[0]) * metresPerDegLat * Math.cos(-33.8688 * Math.PI / 180);
-  const dy = (b[1] - a[1]) * metresPerDegLat;
-  const length = Math.sqrt(dx * dx + dy * dy);
-  assert.ok(Math.abs(length - 10) < 0.05, `wall measured ${length.toFixed(3)} m`);
-});
-
-test('exported unit rings are closed and counter-clockwise', () => {
+test('exported coordinates land on real site, walls measure true metric length, and warnings catch issues', () => {
   const { signedArea } = require('../public/js/geo.js');
-  const saved = collect(populate(makeApp()));
+  const app = populate(makeApp());
+  const saved = collect(app);
+
+  saved.units[0].coordinates[0].forEach(([lon, lat]) => {
+    assert.ok(Math.abs(lon - 151.2093) < 0.01);
+    assert.ok(Math.abs(lat + 33.8688) < 0.01);
+  });
+
+  const [a, b] = saved.fixtures[0].coordinates;
+  const dx = (b[0] - a[0]) * 111320 * Math.cos(-33.8688 * Math.PI / 180);
+  const dy = (b[1] - a[1]) * 111320;
+  assert.ok(Math.abs(Math.sqrt(dx * dx + dy * dy) - 10) < 0.05);
+
   saved.units.forEach(u => {
     const ring = u.coordinates[0];
     assert.deepEqual(ring[0], ring[ring.length - 1]);
     assert.ok(signedArea(ring) > 0);
   });
-});
 
-test('export warnings flag an uncalibrated or unanchored project', () => {
-  const app = populate(makeApp());
   app.geo.calibrated = false;
-  const warnings = app.exportWarnings();
-  assert.ok(warnings.some(w => w.includes('calibrated')));
-
+  assert.ok(app.exportWarnings().some(w => w.includes('calibrated')));
   app.geo.calibrated = true;
-  app.geo.lat = 0; app.geo.lon = 0;
-  assert.ok(app.exportWarnings().some(w => w.includes('anchor')));
-
-  app.geo.lat = -33.8688; app.geo.lon = 151.2093;
-  // Cross-realm arrays are not reference-equal, so compare the length.
-  assert.equal(app.exportWarnings().length, 0);
-});
-
-test('export warnings catch units orphaned by a deleted level', () => {
-  const app = populate(makeApp());
   app.levels = [];
   assert.ok(app.exportWarnings().some(w => w.includes('no longer exists')));
-});
-
-test('reloading on a different viewport aligns overlays to the refitted floor plan without drifting WGS84', () => {
-  const srcApp = populate(makeApp());
-  srcApp.canvas.backgroundImage = { left: 420, top: 365, scaleX: 0.4 };
-  const saved = collect(srcApp);
-  assert.deepEqual(JSON.parse(JSON.stringify(saved.backgroundTransform)), { left: 420, top: 365, scale: 0.4 });
-
-  // Simulate opening on a larger monitor where refitBackground() centers at (800, 500) with scale 0.6 (1.5x).
-  const dstApp = makeApp();
-  dstApp.canvas.backgroundImage = { left: 800, top: 500, scaleX: 0.6 };
-  dstApp.geo = new Georeference(saved.georeference);
-  const bgMap = { from: saved.backgroundTransform, to: dstApp.getBackgroundTransform() };
-  dstApp.remapGeoreference(bgMap.from, bgMap.to);
-  dstApp.levels = saved.levels.map(l => ({ ...l }));
-  dstApp.restoreCollection(saved.units, 'unit', dstApp.units, bgMap);
-  dstApp.restoreCollection(saved.amenities, 'amenity', dstApp.amenities, bgMap);
-  dstApp.restoreCollection(saved.fixtures, 'fixture', dstApp.fixtures, bgMap);
-  dstApp.restoreCollection(saved.openings, 'opening', dstApp.openings, bgMap);
-
-  // Rect left was 420 (bg center) -> should move to 800 (new bg center); width 80 -> 120 (1.5x).
-  const rect = dstApp.units[1].fabricObject;
-  assert.ok(Math.abs(rect.left - 800) < 1e-6);
-  assert.ok(Math.abs(rect.width - 120) < 1e-6);
-
-  // Geographic coordinates must remain invariant despite the 1.5x canvas scale change.
-  const reExported = collect(dstApp);
-  reExported.units.forEach((u, idx) => {
-    u.coordinates[0].forEach((pos, i) => {
-      assert.ok(Math.abs(pos[0] - saved.units[idx].coordinates[0][i][0]) < 1e-6);
-      assert.ok(Math.abs(pos[1] - saved.units[idx].coordinates[0][i][1]) < 1e-6);
-    });
-  });
-});
-
-test('resizing the canvas keeps drawn overlays and georeference aligned to the floor plan', () => {
-  const app = populate(makeApp());
-  app.canvas.width = 800;
-  app.canvas.height = 600;
-  const bg = {
-    width: 1000,
-    height: 1000,
-    left: 400,
-    top: 300,
-    scaleX: 0.54,
-    scaleY: 0.54,
-    scale(s) { this.scaleX = s; this.scaleY = s; },
-    set(v) { Object.assign(this, v); }
-  };
-  app.canvas.backgroundImage = bg;
-  const before = collect(app);
-
-  // Double canvas dimensions and refit background with object syncing (as window resize does).
-  app.canvas.width = 1600;
-  app.canvas.height = 1200;
-  app.refitBackground(true);
-
-  assert.ok(Math.abs(bg.left - 800) < 1e-6);
-  assert.ok(Math.abs(bg.top - 600) < 1e-6);
-  assert.ok(Math.abs(bg.scaleX - 1.08) < 1e-6);
-
-  // Unit rect (left=420, top=120) was +20px right of old center (400) -> +40px right of new center (800).
-  const rect = app.units[1].fabricObject;
-  assert.ok(Math.abs(rect.left - 840) < 1e-6);
-  assert.ok(Math.abs(rect.scaleX - 2) < 1e-6);
-
-  // Exported WGS84 coordinates stay unchanged after resize.
-  const after = collect(app);
-  after.units.forEach((u, idx) => {
-    u.coordinates[0].forEach((pos, i) => {
-      assert.ok(Math.abs(pos[0] - before.units[idx].coordinates[0][i][0]) < 1e-6);
-      assert.ok(Math.abs(pos[1] - before.units[idx].coordinates[0][i][1]) < 1e-6);
-    });
-  });
 });

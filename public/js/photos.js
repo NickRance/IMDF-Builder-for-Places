@@ -11,10 +11,16 @@ class PhotoViewpointManager {
         this.activeCollection = 'default';
         this.collections = [{ id: 'default', label: 'As-Built (Default)', count: 0 }];
         this.comparingReference = false;
+        this.wipeMode = false;
+        this.wipePercent = 50;
         this.pendingUpload = null;
         this.currentFiltered = [];
         this.currentModalIndex = 0;
         this.hoveredId = null;
+        this.headingHandle = null;
+        this.designSystemCache = new Map();
+        this.activeDesignSystem = null;
+        this.preloadedUrls = new Set();
     }
 
     initUI() {
@@ -81,11 +87,132 @@ class PhotoViewpointManager {
             compareBtn.addEventListener('click', () => this.toggleReferenceComparison());
         }
 
+        const wipeBtn = document.getElementById('photoDlgWipeBtn');
+        if (wipeBtn) {
+            wipeBtn.addEventListener('click', () => this.toggleWipeComparison());
+        }
+
+        const wipeRange = document.getElementById('photoDlgWipeRange');
+        if (wipeRange) {
+            wipeRange.addEventListener('input', (e) => {
+                this.wipePercent = Math.min(100, Math.max(0, Number(e.target.value) || 50));
+                const stage = document.getElementById('photoDlgStage');
+                if (stage && stage.style && typeof stage.style.setProperty === 'function') {
+                    stage.style.setProperty('--wipe', `${this.wipePercent}%`);
+                }
+            });
+        }
+
         dialog.addEventListener('keydown', (e) => {
             if (e.key === 'ArrowLeft') this.openLightboxByIndex(this.currentModalIndex - 1);
             if (e.key === 'ArrowRight') this.openLightboxByIndex(this.currentModalIndex + 1);
+            if (/^[1-9]$/.test(e.key)) {
+                const idx = parseInt(e.key, 10) - 1;
+                if (idx >= 0 && idx < this.collections.length) {
+                    const curr = this.currentFiltered[this.currentModalIndex];
+                    this.switchCollectionInLightbox(
+                        this.collections[idx].id,
+                        curr && curr.viewpoint_slug,
+                        curr && curr.id,
+                        curr && curr.unitId
+                    );
+                }
+            }
         });
         dialog.addEventListener('close', () => { dialog.returnValue = ''; });
+    }
+
+    preloadImage(url) {
+        if (!url || this.preloadedUrls.has(url) || typeof Image === 'undefined') return;
+        this.preloadedUrls.add(url);
+        const img = new Image();
+        img.decoding = 'async';
+        img.src = url;
+    }
+
+    async loadDesignSystem(projectId, collectionId) {
+        if (!projectId || !collectionId || collectionId === 'default') {
+            this.activeDesignSystem = null;
+            return null;
+        }
+        const key = `${projectId}:${collectionId}`;
+        if (this.designSystemCache.has(key)) {
+            this.activeDesignSystem = this.designSystemCache.get(key);
+            return this.activeDesignSystem;
+        }
+        try {
+            const res = await fetch(
+                `/api/projects/${encodeURIComponent(projectId)}/design-system?collection=${encodeURIComponent(collectionId)}`
+            );
+            if (res.ok) {
+                const body = await this.app.parseJsonResponse(res);
+                this.designSystemCache.set(key, body);
+                this.activeDesignSystem = body;
+                return body;
+            }
+        } catch {
+            // Non-fatal when no DESIGN.md exists for a project
+        }
+        this.activeDesignSystem = null;
+        return null;
+    }
+
+    showHeadingHandle(record) {
+        this.removeHeadingHandle();
+        if (!record || !record.fabricObject || !fabric.Circle) return;
+        const center = this.app.centreCanvasPoint(record.fabricObject);
+        const rad = ((record.heading_deg || 0) - 90) * Math.PI / 180;
+        const r = 38;
+        const zoom = (this.app.canvas && typeof this.app.canvas.getZoom === 'function' ? this.app.canvas.getZoom() : 1) || 1;
+        const handle = new fabric.Circle({
+            left: center.x + r * Math.cos(rad),
+            top: center.y + r * Math.sin(rad),
+            radius: Math.max(3, 6 / zoom),
+            fill: '#ff5c00',
+            stroke: '#ffffff',
+            strokeWidth: Math.max(1, 2 / zoom),
+            originX: 'center',
+            originY: 'center',
+            hasControls: false,
+            hasBorders: false,
+            selectable: true,
+            evented: true,
+            excludeFromExport: true,
+            _photoHeadingHandle: true,
+            _photoRecord: record
+        });
+        this.headingHandle = handle;
+        this.app.canvas.add(handle);
+        if (typeof this.app.requestRender === 'function') this.app.requestRender();
+    }
+
+    removeHeadingHandle() {
+        if (!this.headingHandle) return;
+        this.app.canvas.remove(this.headingHandle);
+        this.headingHandle = null;
+    }
+
+    updateHeadingFromHandle(handle) {
+        const record = handle && handle._photoRecord;
+        if (!record || !record.fabricObject) return;
+        const center = this.app.centreCanvasPoint(record.fabricObject);
+        const dx = handle.left - center.x;
+        const dy = handle.top - center.y;
+        const deg = Math.round(((Math.atan2(dy, dx) * 180 / Math.PI) + 90 + 360) % 360) % 360;
+        const rad = (deg - 90) * Math.PI / 180;
+        const r = 38;
+        handle.set({
+            left: center.x + r * Math.cos(rad),
+            top: center.y + r * Math.sin(rad)
+        });
+        record.heading_deg = deg;
+        const headIn = typeof document !== 'undefined' && document.getElementById('prop-photo-heading');
+        if (headIn) headIn.value = String(deg);
+        this.refreshPinGraphic(record, false);
+        // Keep handle above rebuilt cone group
+        this.app.canvas.remove(handle);
+        this.app.canvas.add(handle);
+        if (typeof this.app.requestRender === 'function') this.app.requestRender();
     }
 
     async uploadAndActivateTool() {
@@ -106,6 +233,8 @@ class PhotoViewpointManager {
             }
             this.pendingUpload = {
                 uri: result.path,
+                thumb_uri: result.thumb_uri || null,
+                view_uri: result.view_uri || null,
                 sha256: result.sha256,
                 size_bytes: result.size_bytes,
                 media_type: result.media_type,
@@ -163,8 +292,9 @@ class PhotoViewpointManager {
                 fill: pinColor, stroke: '#ffffff', strokeWidth: 2
             });
             const children = [bounds, cone, dot];
+            let txt = null;
             if (indexLabel && fabric.Text) {
-                const txt = new fabric.Text(String(indexLabel), {
+                txt = new fabric.Text(String(indexLabel), {
                     left: 0, top: 0,
                     originX: 'center', originY: 'center',
                     fontSize: 10, fontWeight: 'bold',
@@ -173,7 +303,7 @@ class PhotoViewpointManager {
                 });
                 children.push(txt);
             }
-            return new fabric.Group(children, {
+            const grp = new fabric.Group(children, {
                 left: x,
                 top: y,
                 originX: 'center',
@@ -184,6 +314,12 @@ class PhotoViewpointManager {
                 lockRotation: true,
                 subTargetCheck: false
             });
+            grp._cone = cone;
+            grp._dot = dot;
+            grp._label = txt;
+            grp._headingDeg = headingDeg;
+            grp._fovDeg = fovDeg;
+            return grp;
         }
 
         // Minimal stub fallback for headless Node unit tests
@@ -249,7 +385,11 @@ class PhotoViewpointManager {
             unitId: unit ? unit.id : (opts.unitId || null),
             unitName: unit ? unit.name : (opts.unitName || 'Unassigned'),
             uri: opts.uri || '',
+            thumb_uri: opts.thumb_uri || null,
+            view_uri: opts.view_uri || null,
             reference_uri: opts.reference_uri || null,
+            reference_thumb_uri: opts.reference_thumb_uri || null,
+            reference_view_uri: opts.reference_view_uri || null,
             viewpoint_slug: opts.viewpoint_slug || null,
             media_type: opts.media_type || 'image/jpeg',
             size_bytes: opts.size_bytes || 0,
@@ -270,9 +410,32 @@ class PhotoViewpointManager {
     refreshPinGraphic(record, active = false) {
         if (!record || !record.fabricObject) return;
         const oldObj = record.fabricObject;
-        const center = this.app.centreCanvasPoint(oldObj);
         const levelPhotos = this.app.photos.filter(p => p.levelId === record.levelId);
         const idx = Math.max(0, levelPhotos.indexOf(record)) + 1;
+
+        // Fast path: mutate styles in-place when heading and FOV have not changed,
+        // avoiding fabric.Group destruction/allocation and synchronous renderAll() on hover!
+        if (
+            oldObj._cone &&
+            oldObj._dot &&
+            oldObj._headingDeg === record.heading_deg &&
+            oldObj._fovDeg === record.fov_deg
+        ) {
+            const pinColor = active ? '#d95d39' : '#0f6cbd';
+            const coneFill = active ? 'rgba(217, 93, 57, 0.34)' : 'rgba(15, 108, 189, 0.24)';
+            oldObj._cone.set({ fill: coneFill, stroke: pinColor });
+            oldObj._dot.set({ fill: pinColor });
+            if (oldObj._label) oldObj._label.set({ text: String(idx) });
+            oldObj.set({ dirty: true });
+            if (typeof this.app.requestRender === 'function') {
+                this.app.requestRender();
+            } else {
+                this.app.canvas.renderAll();
+            }
+            return;
+        }
+
+        const center = this.app.centreCanvasPoint(oldObj);
         const wasSelected = this.app.selectedObject === oldObj;
 
         const nextObj = this.createFabricPin(
@@ -294,7 +457,11 @@ class PhotoViewpointManager {
                 this.app.canvas.setActiveObject(nextObj);
             }
         }
-        this.app.canvas.renderAll();
+        if (typeof this.app.requestRender === 'function') {
+            this.app.requestRender();
+        } else {
+            this.app.canvas.renderAll();
+        }
     }
 
     placePhotoAtCanvasPoint(x, y) {
@@ -311,6 +478,8 @@ class PhotoViewpointManager {
             x, y,
             levelId: this.app.currentLevel.id,
             uri: pending.uri,
+            thumb_uri: pending.thumb_uri,
+            view_uri: pending.view_uri,
             sha256: pending.sha256,
             size_bytes: pending.size_bytes,
             media_type: pending.media_type,
@@ -321,6 +490,7 @@ class PhotoViewpointManager {
         this.app.updateCounts();
         this.renderGallery();
         this.app.setTool('select');
+        if (typeof this.app.pushHistory === 'function') this.app.pushHistory('place-photo');
         this.app.showToast(`Photo pin placed in ${record.unitName}`, 'success');
     }
 
@@ -346,7 +516,11 @@ class PhotoViewpointManager {
                 },
                 properties: {
                     uri: p.uri,
+                    ...(p.thumb_uri ? { thumb_uri: p.thumb_uri } : {}),
+                    ...(p.view_uri ? { view_uri: p.view_uri } : {}),
                     ...(p.reference_uri ? { reference_uri: p.reference_uri } : {}),
+                    ...(p.reference_thumb_uri ? { reference_thumb_uri: p.reference_thumb_uri } : {}),
+                    ...(p.reference_view_uri ? { reference_view_uri: p.reference_view_uri } : {}),
                     ...(p.viewpoint_slug ? { viewpoint_slug: p.viewpoint_slug } : {}),
                     media_type: p.media_type || 'image/jpeg',
                     size_bytes: p.size_bytes || 0,
@@ -382,6 +556,7 @@ class PhotoViewpointManager {
     }
 
     clearPhotos() {
+        this.removeHeadingHandle();
         this.app.photos.forEach(p => {
             if (p.fabricObject) this.app.canvas.remove(p.fabricObject);
         });
@@ -423,7 +598,11 @@ class PhotoViewpointManager {
                 unitId: props.unit_id || null,
                 unitName: props.unit_name || 'Unassigned',
                 uri: props.uri || '',
+                thumb_uri: props.thumb_uri || null,
+                view_uri: props.view_uri || null,
                 reference_uri: props.reference_uri || null,
+                reference_thumb_uri: props.reference_thumb_uri || null,
+                reference_view_uri: props.reference_view_uri || null,
                 viewpoint_slug: props.viewpoint_slug || null,
                 media_type: props.media_type,
                 size_bytes: props.size_bytes,
@@ -507,7 +686,36 @@ class PhotoViewpointManager {
         this.activeCollection = collectionId || 'default';
         this.renderCollectionSelect();
         if (this.app.projectId) {
-            await this.loadSidecar(this.app.projectId, this.activeCollection, false);
+            await Promise.all([
+                this.loadSidecar(this.app.projectId, this.activeCollection, false),
+                this.loadDesignSystem(this.app.projectId, this.activeCollection)
+            ]);
+            if (this.app.selectedObject && this.app.selectedObject.imdfData) {
+                this.app.showProperties(this.app.selectedObject.imdfData);
+            }
+        }
+    }
+
+    async switchCollectionInLightbox(collectionId, viewpointSlug, photoId, unitId) {
+        if (!collectionId || collectionId === this.activeCollection) return;
+        await this.switchCollection(collectionId);
+        let match = null;
+        if (viewpointSlug) {
+            match = this.app.photos.find((p) => p.viewpoint_slug === viewpointSlug);
+        }
+        if (!match && photoId) {
+            match = this.app.photos.find((p) => p.id === photoId);
+        }
+        if (!match && unitId) {
+            match = this.app.photos.find((p) => p.unitId === unitId);
+        }
+        if (!match && this.app.photos.length > 0) {
+            match = this.app.photos[0];
+        }
+        if (match) {
+            this.currentFiltered = this.app.photos.slice();
+            this.currentModalIndex = Math.max(0, this.currentFiltered.indexOf(match));
+            this.updateLightboxPresentation(match);
         }
     }
 
@@ -547,6 +755,7 @@ class PhotoViewpointManager {
             } else {
                 this.clearPhotos();
             }
+            await this.loadDesignSystem(projectId, this.activeCollection);
         } catch {
             // Non-fatal if sidecar doesn't exist
         }
@@ -582,6 +791,30 @@ class PhotoViewpointManager {
         }
     }
 
+    renderLightboxConcepts(activePhoto) {
+        const strip = document.getElementById('photoDlgConcepts');
+        if (!strip) return;
+        strip.innerHTML = '';
+        if (!this.collections || this.collections.length <= 1) return;
+
+        this.collections.forEach((col, i) => {
+            const btn = document.createElement('button');
+            btn.type = 'button';
+            btn.className = 'photo-chip';
+            btn.setAttribute('aria-pressed', String(col.id === this.activeCollection));
+            btn.textContent = `${i + 1}. ${col.label}`;
+            btn.addEventListener('click', () => {
+                this.switchCollectionInLightbox(
+                    col.id,
+                    activePhoto && activePhoto.viewpoint_slug,
+                    activePhoto && activePhoto.id,
+                    activePhoto && activePhoto.unitId
+                );
+            });
+            strip.appendChild(btn);
+        });
+    }
+
     updateLightboxPresentation(p) {
         const level = this.app.levels.find(l => l.id === p.levelId);
         const unit = this.app.units.find(u => u.id === p.unitId);
@@ -589,23 +822,51 @@ class PhotoViewpointManager {
         const [lon, lat] = this.app.geo.toLonLat(center.x, center.y);
 
         const titleEl = document.getElementById('photoDlgTitle');
+        const stageEl = document.getElementById('photoDlgStage');
         const imgEl = document.getElementById('photoDlgImg');
+        const refImgEl = document.getElementById('photoDlgRefImg');
+        const wipeDivEl = document.getElementById('photoDlgWipeDivider');
+        const wipeRangeEl = document.getElementById('photoDlgWipeRange');
+        const wipeBtn = document.getElementById('photoDlgWipeBtn');
         const capEl = document.getElementById('photoDlgCaption');
         const metaEl = document.getElementById('photoDlgMeta');
         const compareBtn = document.getElementById('photoDlgCompareBtn');
 
         const hasRef = Boolean(p.reference_uri);
-        const showingRef = hasRef && this.comparingReference;
-        const activeUri = showingRef ? p.reference_uri : p.uri;
+        if (!hasRef) {
+            this.comparingReference = false;
+            this.wipeMode = false;
+        }
+        const showingRef = hasRef && this.comparingReference && !this.wipeMode;
+        const showingWipe = hasRef && this.wipeMode;
+        const primaryViewUri = p.view_uri || p.uri;
+        const refViewUri = p.reference_view_uri || p.reference_uri;
+        const activeUri = showingRef ? refViewUri : primaryViewUri;
 
         if (compareBtn) {
             compareBtn.hidden = !hasRef;
             compareBtn.setAttribute('aria-pressed', String(showingRef));
         }
+        if (wipeBtn) {
+            wipeBtn.hidden = !hasRef;
+            wipeBtn.setAttribute('aria-pressed', String(showingWipe));
+        }
+        if (stageEl && stageEl.style && typeof stageEl.style.setProperty === 'function') {
+            stageEl.style.setProperty('--wipe', `${this.wipePercent}%`);
+        }
+        if (refImgEl) {
+            refImgEl.hidden = !showingWipe;
+            if (showingWipe && refViewUri) refImgEl.src = refViewUri;
+        }
+        if (wipeDivEl) wipeDivEl.hidden = !showingWipe;
+        if (wipeRangeEl) {
+            wipeRangeEl.hidden = !showingWipe;
+            wipeRangeEl.value = String(this.wipePercent);
+        }
 
         const unitName = unit ? unit.name : (p.unitName || 'Unassigned');
         const levelName = level ? level.name : '';
-        const modeTag = showingRef ? ' [As-Built Reference]' : '';
+        const modeTag = showingRef ? ' [As-Built Reference]' : (showingWipe ? ' [Split Wipe Comparison]' : '');
         if (titleEl) {
             titleEl.textContent = `${unitName}${levelName ? ' — ' + levelName : ''}${modeTag} (${this.currentModalIndex + 1}/${this.currentFiltered.length})`;
         }
@@ -617,15 +878,37 @@ class PhotoViewpointManager {
         if (metaEl) {
             metaEl.textContent = `collection: ${this.activeCollection}  |  unit_id: ${p.unitId || 'none'}  |  level_id: ${p.levelId || 'none'}  |  coords: [${lon}, ${lat}]  |  heading: ${p.heading_deg}°  |  uri: ${activeUri}`;
         }
+
+        this.renderLightboxConcepts(p);
+
+        // Preload adjacent photos and As-Built reference for zero-flicker navigation
+        if (refViewUri) this.preloadImage(refViewUri);
+        if (this.currentFiltered.length > 1) {
+            const prev = this.currentFiltered[(this.currentModalIndex - 1 + this.currentFiltered.length) % this.currentFiltered.length];
+            const next = this.currentFiltered[(this.currentModalIndex + 1) % this.currentFiltered.length];
+            if (prev) this.preloadImage(prev.view_uri || prev.uri);
+            if (next) this.preloadImage(next.view_uri || next.uri);
+        }
     }
 
     toggleReferenceComparison() {
         if (!this.currentFiltered.length) return false;
         const p = this.currentFiltered[this.currentModalIndex];
         if (!p || !p.reference_uri) return false;
+        this.wipeMode = false;
         this.comparingReference = !this.comparingReference;
         this.updateLightboxPresentation(p);
         return this.comparingReference;
+    }
+
+    toggleWipeComparison() {
+        if (!this.currentFiltered.length) return false;
+        const p = this.currentFiltered[this.currentModalIndex];
+        if (!p || !p.reference_uri) return false;
+        this.comparingReference = false;
+        this.wipeMode = !this.wipeMode;
+        this.updateLightboxPresentation(p);
+        return this.wipeMode;
     }
 
     openLightboxByIndex(index) {
@@ -634,6 +917,7 @@ class PhotoViewpointManager {
 
         this.currentModalIndex = (index + this.currentFiltered.length) % this.currentFiltered.length;
         this.comparingReference = false;
+        this.wipeMode = false;
         const p = this.currentFiltered[this.currentModalIndex];
         this.updateLightboxPresentation(p);
 
@@ -707,9 +991,10 @@ class PhotoViewpointManager {
             card.dataset.id = p.id;
 
             const thumb = document.createElement('img');
-            thumb.src = p.uri;
+            thumb.src = p.thumb_uri || p.uri;
             thumb.alt = p.caption || unitName;
             thumb.loading = 'lazy';
+            thumb.decoding = 'async';
 
             const info = document.createElement('div');
             info.className = 'photo-card-info';

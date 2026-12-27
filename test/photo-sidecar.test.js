@@ -146,10 +146,10 @@ test('sidecar GeoJSON round-trips across viewports and preserves WGS84 coordinat
   });
   const before = app.photoManager.toSidecarGeoJSON();
 
-  // Double viewport size and refit background with object syncing
+  // Double viewport size and refit camera viewport without mutating IMDF world coordinates
   app.canvas.width = 1600;
   app.canvas.height = 1200;
-  app.refitBackground(true);
+  app.fitFloorplanViewport();
 
   const afterResize = app.photoManager.toSidecarGeoJSON();
   assert.ok(Math.abs(afterResize.features[0].geometry.coordinates[0] - before.features[0].geometry.coordinates[0]) < 1e-6);
