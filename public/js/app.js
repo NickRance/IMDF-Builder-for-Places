@@ -1760,7 +1760,7 @@ class IMDFBuilder {
             this.restoreCollection(data.openings, 'opening', this.openings, bgMap);
 
             if (this.photoManager) {
-                await this.photoManager.loadSidecar(this.projectId);
+                await this.photoManager.loadSidecar(this.projectId, 'default', true);
             }
 
             this.renderLevelsList();
@@ -1810,7 +1810,12 @@ class IMDFBuilder {
 
             this.renderLevelsList();
             this.updateCounts();
-            if (this.photoManager) this.photoManager.renderGallery();
+            if (this.photoManager) {
+                this.photoManager.activeCollection = 'default';
+                this.photoManager.collections = [{ id: 'default', label: 'As-Built (Default)', count: 0 }];
+                this.photoManager.renderCollectionSelect();
+                this.photoManager.renderGallery();
+            }
             this.clearSelection();
             this.canvas.renderAll();
             this.showToast('New project started', 'info');

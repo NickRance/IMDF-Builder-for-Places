@@ -8,6 +8,9 @@ class PhotoViewpointManager {
         this.app = app;
         this.visible = true;
         this.activeUnitFilter = 'all';
+        this.activeCollection = 'default';
+        this.collections = [{ id: 'default', label: 'As-Built (Default)', count: 0 }];
+        this.comparingReference = false;
         this.pendingUpload = null;
         this.currentFiltered = [];
         this.currentModalIndex = 0;
@@ -20,6 +23,14 @@ class PhotoViewpointManager {
             toggle.addEventListener('change', (e) => {
                 this.visible = !!e.target.checked;
                 this.app.applyLevelVisibility();
+            });
+        }
+
+        const collectionSelect = document.getElementById('photoCollectionSelect');
+        if (collectionSelect) {
+            collectionSelect.addEventListener('change', async (e) => {
+                const nextCollection = e.target.value || 'default';
+                await this.switchCollection(nextCollection);
             });
         }
 
@@ -64,6 +75,11 @@ class PhotoViewpointManager {
         const nextBtn = document.getElementById('photoDlgNext');
         if (prevBtn) prevBtn.addEventListener('click', () => this.openLightboxByIndex(this.currentModalIndex - 1));
         if (nextBtn) nextBtn.addEventListener('click', () => this.openLightboxByIndex(this.currentModalIndex + 1));
+
+        const compareBtn = document.getElementById('photoDlgCompareBtn');
+        if (compareBtn) {
+            compareBtn.addEventListener('click', () => this.toggleReferenceComparison());
+        }
 
         dialog.addEventListener('keydown', (e) => {
             if (e.key === 'ArrowLeft') this.openLightboxByIndex(this.currentModalIndex - 1);
@@ -233,6 +249,8 @@ class PhotoViewpointManager {
             unitId: unit ? unit.id : (opts.unitId || null),
             unitName: unit ? unit.name : (opts.unitName || 'Unassigned'),
             uri: opts.uri || '',
+            reference_uri: opts.reference_uri || null,
+            viewpoint_slug: opts.viewpoint_slug || null,
             media_type: opts.media_type || 'image/jpeg',
             size_bytes: opts.size_bytes || 0,
             sha256: opts.sha256 || null,
@@ -328,6 +346,8 @@ class PhotoViewpointManager {
                 },
                 properties: {
                     uri: p.uri,
+                    ...(p.reference_uri ? { reference_uri: p.reference_uri } : {}),
+                    ...(p.viewpoint_slug ? { viewpoint_slug: p.viewpoint_slug } : {}),
                     media_type: p.media_type || 'image/jpeg',
                     size_bytes: p.size_bytes || 0,
                     sha256: p.sha256 || null,
@@ -347,10 +367,13 @@ class PhotoViewpointManager {
             };
         });
 
+        const activeMeta = this.collections.find(c => c.id === this.activeCollection);
         return {
             type: 'FeatureCollection',
             imdf_sidecar_version: '1.0.0',
             extension: 'imdf:sidecar:imdf_builder:media_viewpoint#1.0.0',
+            collection_id: this.activeCollection || 'default',
+            collection_label: activeMeta ? activeMeta.label : (this.activeCollection || 'As-Built (Default)'),
             generated: new Date().toISOString(),
             venue_id: venueId,
             building_id: buildingId,
@@ -372,6 +395,17 @@ class PhotoViewpointManager {
             throw new Error('Invalid GeoJSON FeatureCollection');
         }
         this.clearPhotos();
+        if (fc.collection_id) {
+            this.activeCollection = fc.collection_id;
+            if (!this.collections.some(c => c.id === fc.collection_id)) {
+                this.collections.push({
+                    id: fc.collection_id,
+                    label: fc.collection_label || fc.collection_id,
+                    count: fc.features.length
+                });
+            }
+            this.renderCollectionSelect();
+        }
         fc.features.forEach(f => {
             if (!f.geometry || f.geometry.type !== 'Point' || !Array.isArray(f.geometry.coordinates)) return;
             const [lon, lat] = f.geometry.coordinates;
@@ -389,6 +423,8 @@ class PhotoViewpointManager {
                 unitId: props.unit_id || null,
                 unitName: props.unit_name || 'Unassigned',
                 uri: props.uri || '',
+                reference_uri: props.reference_uri || null,
+                viewpoint_slug: props.viewpoint_slug || null,
                 media_type: props.media_type,
                 size_bytes: props.size_bytes,
                 sha256: props.sha256,
@@ -433,23 +469,80 @@ class PhotoViewpointManager {
         this.app.showToast(`Exported ${fc.features.length} photo viewpoints`, 'success');
     }
 
-    async saveSidecar(projectId) {
+    renderCollectionSelect() {
+        const select = document.getElementById('photoCollectionSelect');
+        if (!select) return;
+        select.innerHTML = '';
+        this.collections.forEach(col => {
+            const opt = document.createElement('option');
+            opt.value = col.id;
+            const suffix = Number.isFinite(col.count) && col.count > 0 ? ` (${col.count})` : '';
+            opt.textContent = `${col.label}${suffix}`;
+            opt.selected = col.id === this.activeCollection;
+            select.appendChild(opt);
+        });
+    }
+
+    async loadCollections(projectId) {
+        if (!projectId) return this.collections;
+        try {
+            const res = await fetch(`/api/projects/${encodeURIComponent(projectId)}/photo-collections`);
+            if (res.ok) {
+                const body = await this.app.parseJsonResponse(res);
+                if (body && Array.isArray(body.collections) && body.collections.length > 0) {
+                    this.collections = body.collections;
+                }
+            }
+        } catch {
+            // Non-fatal fallback to default collection entry
+        }
+        if (!this.collections.some(c => c.id === this.activeCollection)) {
+            this.activeCollection = 'default';
+        }
+        this.renderCollectionSelect();
+        return this.collections;
+    }
+
+    async switchCollection(collectionId) {
+        this.activeCollection = collectionId || 'default';
+        this.renderCollectionSelect();
+        if (this.app.projectId) {
+            await this.loadSidecar(this.app.projectId, this.activeCollection, false);
+        }
+    }
+
+    async saveSidecar(projectId, collection = this.activeCollection) {
         if (!projectId) return;
+        const targetCollection = collection || 'default';
         const fc = this.toSidecarGeoJSON();
-        await fetch(`/api/projects/${projectId}/photos`, {
+        const qs = targetCollection !== 'default'
+            ? `?collection=${encodeURIComponent(targetCollection)}`
+            : '';
+        await fetch(`/api/projects/${encodeURIComponent(projectId)}/photos${qs}`, {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify(fc)
         });
     }
 
-    async loadSidecar(projectId) {
+    async loadSidecar(projectId, collection = 'default', refreshCollections = true) {
         if (!projectId) return;
+        if (refreshCollections) {
+            this.activeCollection = collection || 'default';
+            await this.loadCollections(projectId);
+        } else {
+            this.activeCollection = collection || 'default';
+            this.renderCollectionSelect();
+        }
         try {
-            const res = await fetch(`/api/projects/${projectId}/photos`);
+            const qs = this.activeCollection !== 'default'
+                ? `?collection=${encodeURIComponent(this.activeCollection)}`
+                : '';
+            const res = await fetch(`/api/projects/${encodeURIComponent(projectId)}/photos${qs}`);
             if (!res.ok) return;
             const fc = await this.app.parseJsonResponse(res);
             if (fc && fc.type === 'FeatureCollection' && Array.isArray(fc.features) && fc.features.length > 0) {
+                fc.collection_id = fc.collection_id || this.activeCollection;
                 this.importSidecarGeoJSON(fc);
             } else {
                 this.clearPhotos();
@@ -489,12 +582,7 @@ class PhotoViewpointManager {
         }
     }
 
-    openLightboxByIndex(index) {
-        const dialog = document.getElementById('photoLightbox');
-        if (!dialog || !this.currentFiltered.length) return;
-
-        this.currentModalIndex = (index + this.currentFiltered.length) % this.currentFiltered.length;
-        const p = this.currentFiltered[this.currentModalIndex];
+    updateLightboxPresentation(p) {
         const level = this.app.levels.find(l => l.id === p.levelId);
         const unit = this.app.units.find(u => u.id === p.unitId);
         const center = this.app.centreCanvasPoint(p.fabricObject);
@@ -504,18 +592,50 @@ class PhotoViewpointManager {
         const imgEl = document.getElementById('photoDlgImg');
         const capEl = document.getElementById('photoDlgCaption');
         const metaEl = document.getElementById('photoDlgMeta');
+        const compareBtn = document.getElementById('photoDlgCompareBtn');
+
+        const hasRef = Boolean(p.reference_uri);
+        const showingRef = hasRef && this.comparingReference;
+        const activeUri = showingRef ? p.reference_uri : p.uri;
+
+        if (compareBtn) {
+            compareBtn.hidden = !hasRef;
+            compareBtn.setAttribute('aria-pressed', String(showingRef));
+        }
 
         const unitName = unit ? unit.name : (p.unitName || 'Unassigned');
         const levelName = level ? level.name : '';
-        if (titleEl) titleEl.textContent = `${unitName}${levelName ? ' — ' + levelName : ''} (${this.currentModalIndex + 1}/${this.currentFiltered.length})`;
+        const modeTag = showingRef ? ' [As-Built Reference]' : '';
+        if (titleEl) {
+            titleEl.textContent = `${unitName}${levelName ? ' — ' + levelName : ''}${modeTag} (${this.currentModalIndex + 1}/${this.currentFiltered.length})`;
+        }
         if (imgEl) {
-            imgEl.src = p.uri;
+            imgEl.src = activeUri;
             imgEl.alt = p.caption || unitName;
         }
         if (capEl) capEl.textContent = p.caption || '(No caption)';
         if (metaEl) {
-            metaEl.textContent = `unit_id: ${p.unitId || 'none'}  |  level_id: ${p.levelId || 'none'}  |  coords: [${lon}, ${lat}]  |  heading: ${p.heading_deg}°  |  uri: ${p.uri}`;
+            metaEl.textContent = `collection: ${this.activeCollection}  |  unit_id: ${p.unitId || 'none'}  |  level_id: ${p.levelId || 'none'}  |  coords: [${lon}, ${lat}]  |  heading: ${p.heading_deg}°  |  uri: ${activeUri}`;
         }
+    }
+
+    toggleReferenceComparison() {
+        if (!this.currentFiltered.length) return false;
+        const p = this.currentFiltered[this.currentModalIndex];
+        if (!p || !p.reference_uri) return false;
+        this.comparingReference = !this.comparingReference;
+        this.updateLightboxPresentation(p);
+        return this.comparingReference;
+    }
+
+    openLightboxByIndex(index) {
+        const dialog = document.getElementById('photoLightbox');
+        if (!dialog || !this.currentFiltered.length) return;
+
+        this.currentModalIndex = (index + this.currentFiltered.length) % this.currentFiltered.length;
+        this.comparingReference = false;
+        const p = this.currentFiltered[this.currentModalIndex];
+        this.updateLightboxPresentation(p);
 
         if (!dialog.open && typeof dialog.showModal === 'function') {
             dialog.showModal();

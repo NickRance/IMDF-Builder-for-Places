@@ -107,17 +107,32 @@ function getProjectFilePath(id) {
   return filepath;
 }
 
+// Validate optional photo collection slug ('default' maps to <id>.photos.geojson;
+// named collections map to <id>.photos.<collection>.geojson).
+function validateCollectionSlug(slug) {
+  if (slug === undefined || slug === null || slug === '' || slug === 'default') {
+    return 'default';
+  }
+  if (typeof slug !== 'string' || !/^[a-z0-9][a-z0-9-]{0,39}$/.test(slug)) {
+    throw new Error('Invalid collection ID');
+  }
+  return slug;
+}
+
 // Companion photo sidecar path (kept separate from core IMDF to preserve
 // strict Apple Maps / Microsoft Places 16-file IMDF 1.0.0 compatibility).
-function getProjectPhotosFilePath(id) {
+function getProjectPhotosFilePath(id, collection = 'default') {
   const validatedId = validateProjectId(id);
-  const filename = `${validatedId}.photos.geojson`;
+  const validatedCollection = validateCollectionSlug(collection);
+  const filename = validatedCollection === 'default'
+    ? `${validatedId}.photos.geojson`
+    : `${validatedId}.photos.${validatedCollection}.geojson`;
   const filepath = path.join('projects', filename);
 
   const resolvedPath = path.resolve(filepath);
   const projectsDir = path.resolve('projects');
 
-  if (!resolvedPath.startsWith(projectsDir)) {
+  if (!resolvedPath.startsWith(projectsDir + path.sep)) {
     throw new Error('Invalid project path');
   }
 
@@ -224,10 +239,66 @@ app.get('/api/projects/:id', projectLimiter, async (req, res) => {
   }
 });
 
-// Load companion photo sidecar GeoJSON for a project
+// List available photo collections (As-Built default + named concept sidecars) for a project
+app.get('/api/projects/:id/photo-collections', projectLimiter, async (req, res) => {
+  try {
+    const validatedId = validateProjectId(req.params.id);
+    const files = await fs.readdir('projects');
+    const defaultFile = `${validatedId}.photos.geojson`;
+    const prefix = `${validatedId}.photos.`;
+    const suffix = '.geojson';
+    const collections = [];
+
+    // Always expose 'default' first so projects can view/create their primary As-Built sidecar
+    let defaultMeta = { id: 'default', label: 'As-Built (Default)', count: 0 };
+    if (files.includes(defaultFile)) {
+      try {
+        const fc = JSON.parse(await fs.readFile(path.join('projects', defaultFile), 'utf-8'));
+        defaultMeta = {
+          id: 'default',
+          label: fc.collection_label || 'As-Built (Default)',
+          count: Array.isArray(fc.features) ? fc.features.length : 0
+        };
+      } catch {
+        // Keep fallback metadata if malformed
+      }
+    }
+    collections.push(defaultMeta);
+
+    const namedFiles = files
+      .filter((f) => f !== defaultFile && f.startsWith(prefix) && f.endsWith(suffix))
+      .sort();
+
+    for (const file of namedFiles) {
+      const slug = file.slice(prefix.length, -suffix.length);
+      try {
+        validateCollectionSlug(slug);
+        const fc = JSON.parse(await fs.readFile(path.join('projects', file), 'utf-8'));
+        collections.push({
+          id: slug,
+          label: fc.collection_label || slug,
+          count: Array.isArray(fc.features) ? fc.features.length : 0
+        });
+      } catch {
+        // Skip invalid filenames or unreadable JSON
+      }
+    }
+
+    res.json({ projectId: validatedId, collections });
+  } catch (error) {
+    if (error.message === 'Invalid project ID format' || error.message === 'Invalid project path' || error.message === 'Invalid project ID length') {
+      res.status(400).json({ error: 'Invalid project ID' });
+    } else {
+      res.status(500).json({ error: 'Error listing photo collections' });
+    }
+  }
+});
+
+// Load companion photo sidecar GeoJSON for a project (optional ?collection=<slug>)
 app.get('/api/projects/:id/photos', projectLimiter, async (req, res) => {
   try {
-    const filepath = getProjectPhotosFilePath(req.params.id);
+    const collection = validateCollectionSlug(req.query.collection);
+    const filepath = getProjectPhotosFilePath(req.params.id, collection);
     const data = await fs.readFile(filepath, 'utf-8');
     res.json(JSON.parse(data));
   } catch (error) {
@@ -235,8 +306,11 @@ app.get('/api/projects/:id/photos', projectLimiter, async (req, res) => {
       return res.json({
         type: 'FeatureCollection',
         imdf_sidecar_version: '1.0.0',
+        collection_id: req.query.collection || 'default',
         features: []
       });
+    } else if (error.message === 'Invalid collection ID') {
+      res.status(400).json({ error: 'Invalid collection ID' });
     } else if (error.message === 'Invalid project ID format' || error.message === 'Invalid project path' || error.message === 'Invalid project ID length') {
       res.status(400).json({ error: 'Invalid project ID' });
     } else {
@@ -245,18 +319,21 @@ app.get('/api/projects/:id/photos', projectLimiter, async (req, res) => {
   }
 });
 
-// Save companion photo sidecar GeoJSON for a project
+// Save companion photo sidecar GeoJSON for a project (optional ?collection=<slug>)
 app.post('/api/projects/:id/photos', projectLimiter, async (req, res) => {
   try {
-    const filepath = getProjectPhotosFilePath(req.params.id);
+    const collection = validateCollectionSlug(req.query.collection);
+    const filepath = getProjectPhotosFilePath(req.params.id, collection);
     const sidecar = req.body;
     if (!sidecar || sidecar.type !== 'FeatureCollection' || !Array.isArray(sidecar.features)) {
       return res.status(400).json({ error: 'Expected a GeoJSON FeatureCollection' });
     }
     await fs.writeFile(filepath, JSON.stringify(sidecar, null, 2) + '\n');
-    res.json({ success: true, count: sidecar.features.length });
+    res.json({ success: true, collection, count: sidecar.features.length });
   } catch (error) {
-    if (error.message === 'Invalid project ID format' || error.message === 'Invalid project path' || error.message === 'Invalid project ID length') {
+    if (error.message === 'Invalid collection ID') {
+      res.status(400).json({ error: 'Invalid collection ID' });
+    } else if (error.message === 'Invalid project ID format' || error.message === 'Invalid project path' || error.message === 'Invalid project ID length') {
       res.status(400).json({ error: 'Invalid project ID' });
     } else {
       res.status(500).json({ error: 'Error saving photo sidecar' });
@@ -330,9 +407,19 @@ app.use((err, req, res, next) => {
   res.status(err.status || 500).json({ error: err.message || 'Internal server error' });
 });
 
-// Start server
-ensureDirectories().then(() => {
-  app.listen(PORT, () => {
-    console.log(`IMDF Builder server running on http://localhost:${PORT}`);
+// Start server only when executed directly (allows unit testing route helpers)
+if (require.main === module) {
+  ensureDirectories().then(() => {
+    app.listen(PORT, () => {
+      console.log(`IMDF Builder server running on http://localhost:${PORT}`);
+    });
   });
-});
+}
+
+module.exports = {
+  app,
+  validateProjectId,
+  validateCollectionSlug,
+  getProjectFilePath,
+  getProjectPhotosFilePath
+};

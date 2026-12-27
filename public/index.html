@@ -227,6 +227,12 @@
                     <h2>Photos (Sidecar)</h2>
                     <p class="hint">Linked by IMDF unit &amp; level UUIDs without altering the core 16-file IMDF export.</p>
                     <div class="form-group">
+                        <label for="photoCollectionSelect">Collection / Concept:</label>
+                        <select id="photoCollectionSelect" class="photo-collection-select">
+                            <option value="default">As-Built (Default)</option>
+                        </select>
+                    </div>
+                    <div class="form-group">
                         <input type="file" id="photoUploadInput" accept=".jpg,.jpeg,.png,.webp">
                         <div class="button-group" style="margin-top:6px;">
                             <button id="uploadPhotoBtn" type="button" class="btn btn-primary btn-sm">Upload &amp; Pin</button>
@@ -295,9 +301,12 @@
     <dialog id="photoLightbox" class="photo-lightbox" closedby="any" aria-labelledby="photoDlgTitle">
         <div class="photo-dlg-header">
             <h1 id="photoDlgTitle">Photo</h1>
-            <form method="dialog">
-                <button type="submit" class="btn btn-secondary btn-sm" autofocus>Close</button>
-            </form>
+            <div class="photo-dlg-actions">
+                <button type="button" id="photoDlgCompareBtn" class="btn btn-secondary btn-sm" aria-pressed="false" hidden>Compare As-Built</button>
+                <form method="dialog">
+                    <button type="submit" class="btn btn-secondary btn-sm" autofocus>Close</button>
+                </form>
+            </div>
         </div>
         <div class="photo-dlg-body">
             <button type="button" class="photo-dlg-nav prev" id="photoDlgPrev" aria-label="Previous photo">&#8249;</button>
