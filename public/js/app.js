@@ -10,9 +10,15 @@ class IMDFBuilder {
         this.amenities = [];
         this.fixtures = [];
         this.openings = [];
+        this.photos = [];
+        this.venueId = null;
+        this.buildingId = null;
         this.selectedObject = null;
         this.projectId = null;
         this.floorplanImage = null;
+        this.photoManager = (typeof PhotoViewpointManager !== 'undefined')
+            ? new PhotoViewpointManager(this)
+            : null;
 
         // Georeferencing — canvas pixels to WGS84 (see public/js/geo.js)
         this.geo = new Georeference({});
@@ -46,6 +52,7 @@ class IMDFBuilder {
         this.initCanvas();
         this.attachEventListeners();
         this.initGeoControls();
+        if (this.photoManager) this.photoManager.initUI();
         this.updateCounts();
         this.initTheme();
         this.loadVersion();
@@ -306,6 +313,8 @@ class IMDFBuilder {
             this.canvas.isDrawingMode = false;
             if (tool === 'unit') {
                 this.showDrawingHint('Click to place vertices — double-click or click near start to close the polygon. Esc to cancel.');
+            } else if (tool === 'photo') {
+                this.showDrawingHint('Click anywhere on the floor plan to place the uploaded photo pin.');
             } else {
                 this.hideDrawingHint();
             }
@@ -334,6 +343,12 @@ class IMDFBuilder {
             const p = this.canvas.getPointer(event.e);
             if (this.currentTool === 'calibrate') this.handleCalibrationClick(p);
             else this.handleAnchorClick(p);
+            return;
+        }
+
+        if (this.currentTool === 'photo') {
+            const p = this.canvas.getPointer(event.e);
+            if (this.photoManager) this.photoManager.placePhotoAtCanvasPoint(p.x, p.y);
             return;
         }
 
@@ -398,6 +413,11 @@ class IMDFBuilder {
     handleCanvasDblClick(event) {
         if (this.currentTool === 'unit' && this.polyPoints.length >= 3) {
             this.closePolygon();
+            return;
+        }
+        if (this.currentTool === 'select' && event && event.target && event.target.imdfData &&
+            event.target.imdfData.type === 'photo' && this.photoManager) {
+            this.photoManager.openLightboxById(event.target.imdfData.id);
         }
     }
 
@@ -750,11 +770,71 @@ class IMDFBuilder {
             unit: 'Unit / Room',
             amenity: 'Amenity',
             fixture: 'Fixture',
-            opening: 'Opening / Door'
+            opening: 'Opening / Door',
+            photo: 'Photo Viewpoint'
         };
         const typeLabel = typeMap[data.type] || (data.levelId ? 'Item' : 'Unknown');
 
         let html = `<span class="prop-type-badge">${typeLabel}</span>`;
+
+        if (data.type === 'photo') {
+            const levelUnits = this.units.filter(u => !data.levelId || u.levelId === data.levelId);
+            const unitOptions = ['<option value="">(Unassigned)</option>']
+                .concat(levelUnits.map(u => `<option value="${u.id}" ${data.unitId === u.id ? 'selected' : ''}>${u.name || u.id}</option>`))
+                .join('');
+            html += `
+                <div class="property-field">
+                    <label>ID:</label>
+                    <input type="text" value="${data.id || ''}" readonly />
+                </div>
+                <div class="property-field">
+                    <label>Linked Unit (unit_id):</label>
+                    <select id="prop-photo-unit">${unitOptions}</select>
+                </div>
+                <div class="property-field">
+                    <label>Caption:</label>
+                    <input type="text" id="prop-photo-caption" value="${(data.caption || '').replace(/"/g, '&quot;')}" />
+                </div>
+                <div class="property-field">
+                    <label>Heading (° clockwise from North):</label>
+                    <input type="number" id="prop-photo-heading" min="0" max="359" step="5" value="${data.heading_deg ?? 0}" />
+                </div>
+                <div class="property-field">
+                    <label>Field of View (°):</label>
+                    <input type="number" id="prop-photo-fov" min="20" max="140" step="5" value="${data.fov_deg ?? 70}" />
+                </div>
+                <button id="openPhotoLightboxBtn" type="button" class="btn btn-primary" style="width: 100%; margin-top: 8px;">
+                    View Full Photo
+                </button>
+            `;
+            panel.innerHTML = html;
+            const applyPhotoChanges = () => {
+                const unitSel = document.getElementById('prop-photo-unit');
+                const capIn = document.getElementById('prop-photo-caption');
+                const headIn = document.getElementById('prop-photo-heading');
+                const fovIn = document.getElementById('prop-photo-fov');
+                if (unitSel) {
+                    data.unitId = unitSel.value || null;
+                    const u = this.units.find(x => x.id === data.unitId);
+                    data.unitName = u ? u.name : 'Unassigned';
+                }
+                if (capIn) data.caption = capIn.value;
+                if (headIn) data.heading_deg = ((parseFloat(headIn.value) || 0) % 360 + 360) % 360;
+                if (fovIn) data.fov_deg = Math.min(140, Math.max(20, parseFloat(fovIn.value) || 70));
+                if (this.photoManager) {
+                    this.photoManager.refreshPinGraphic(data, false);
+                    this.photoManager.renderGallery();
+                }
+            };
+            panel.querySelectorAll('input:not([readonly]), select').forEach(el => {
+                el.addEventListener('change', applyPhotoChanges);
+            });
+            const viewBtn = document.getElementById('openPhotoLightboxBtn');
+            if (viewBtn && this.photoManager) {
+                viewBtn.addEventListener('click', () => this.photoManager.openLightboxById(data.id));
+            }
+            return;
+        }
 
         // Vertex-edit tip for polygons
         if (data.type === 'unit' && this.selectedObject && this.selectedObject.type === 'polygon') {
@@ -859,10 +939,12 @@ class IMDFBuilder {
         this.amenities = this.amenities.filter(a => a.id !== data.id);
         this.fixtures = this.fixtures.filter(f => f.id !== data.id);
         this.openings = this.openings.filter(o => o.id !== data.id);
+        if (this.photos) this.photos = this.photos.filter(p => p.id !== data.id);
 
         this.selectedObject = null;
         this.clearSelection();
         this.updateCounts();
+        if (this.photoManager) this.photoManager.renderGallery();
     }
 
     addLevel(options) {
@@ -951,10 +1033,12 @@ class IMDFBuilder {
     applyLevelVisibility() {
         const showAll = this.levels.length <= 1 || !this.currentLevel;
         const currentId = this.currentLevel && this.currentLevel.id;
+        const photosVisible = this.photoManager ? this.photoManager.visible : true;
 
         this.canvas.getObjects().forEach(obj => {
             if (!obj.imdfData) return;
-            const visible = showAll || obj.imdfData.levelId === currentId;
+            const onLevel = showAll || obj.imdfData.levelId === currentId;
+            const visible = obj.imdfData.type === 'photo' ? (onLevel && photosVisible) : onLevel;
             obj.set({ visible, evented: visible, selectable: visible });
         });
 
@@ -963,6 +1047,7 @@ class IMDFBuilder {
             this.clearSelection();
         }
         this.canvas.renderAll();
+        if (this.photoManager) this.photoManager.renderGallery();
     }
 
     removeLevel(levelId) {
@@ -983,6 +1068,7 @@ class IMDFBuilder {
         this.amenities = this.amenities.filter(a => a.levelId !== levelId);
         this.fixtures = this.fixtures.filter(f => f.levelId !== levelId);
         this.openings = this.openings.filter(o => o.levelId !== levelId);
+        if (this.photos) this.photos = this.photos.filter(p => p.levelId !== levelId);
 
         if (this.currentLevel && this.currentLevel.id === levelId) {
             this.currentLevel = null;
@@ -1259,7 +1345,7 @@ class IMDFBuilder {
 
         this.canvas.getObjects().forEach(obj => {
             if (!obj.imdfData) return;
-            if (obj.type === 'circle') {
+            if (obj.type === 'circle' || obj.imdfData.type === 'photo') {
                 const c = this.centreCanvasPoint(obj);
                 const dx = mapX(c.x) - c.x;
                 const dy = mapY(c.y) - c.y;
@@ -1468,6 +1554,9 @@ class IMDFBuilder {
 
             if (response.ok && result.success) {
                 this.projectId = result.projectId;
+                if (this.photoManager) {
+                    await this.photoManager.saveSidecar(this.projectId);
+                }
                 this.showToast('Project saved successfully!', 'success');
             } else {
                 this.showToast('Save failed: ' + (result.error || `HTTP ${response.status}`), 'error');
@@ -1608,6 +1697,9 @@ class IMDFBuilder {
             this.amenities = [];
             this.fixtures = [];
             this.openings = [];
+            this.photos = [];
+            this.venueId = (data.venue && data.venue.id) || null;
+            this.buildingId = (data.building && data.building.id) || null;
             this.currentLevel = null;
 
             this.projectId = project.id;
@@ -1667,6 +1759,10 @@ class IMDFBuilder {
             this.restoreCollection(data.fixtures, 'fixture', this.fixtures, bgMap);
             this.restoreCollection(data.openings, 'opening', this.openings, bgMap);
 
+            if (this.photoManager) {
+                await this.photoManager.loadSidecar(this.projectId);
+            }
+
             this.renderLevelsList();
             if (this.levels.length > 0) {
                 // Select the level last, so its visibility filter applies to the
@@ -1698,6 +1794,9 @@ class IMDFBuilder {
             this.amenities = [];
             this.fixtures = [];
             this.openings = [];
+            this.photos = [];
+            this.venueId = null;
+            this.buildingId = null;
             this.currentLevel = null;
             this.projectId = null;
             this.floorplanImage = null;
@@ -1711,6 +1810,7 @@ class IMDFBuilder {
 
             this.renderLevelsList();
             this.updateCounts();
+            if (this.photoManager) this.photoManager.renderGallery();
             this.clearSelection();
             this.canvas.renderAll();
             this.showToast('New project started', 'info');
@@ -2179,11 +2279,13 @@ class IMDFBuilder {
     }
 
     updateCounts() {
-        document.getElementById('levelCount').textContent = this.levels.length;
-        document.getElementById('unitCount').textContent = this.units.length;
-        document.getElementById('amenityCount').textContent = this.amenities.length;
-        document.getElementById('fixtureCount').textContent = this.fixtures.length;
-        document.getElementById('openingCount').textContent = this.openings.length;
+        const set = (id, val) => { const el = document.getElementById(id); if (el) el.textContent = val; };
+        set('levelCount', this.levels.length);
+        set('unitCount', this.units.length);
+        set('amenityCount', this.amenities.length);
+        set('fixtureCount', this.fixtures.length);
+        set('openingCount', this.openings.length);
+        set('photoCount', (this.photos || []).length);
     }
 
     updateCanvasInfo(text) {

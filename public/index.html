@@ -142,6 +142,7 @@
                         <button id="placeAmenityBtn" class="btn btn-tool" data-tool="amenity">● Place Amenity</button>
                         <button id="placeFixtureBtn" class="btn btn-tool" data-tool="fixture">— Place Fixture</button>
                         <button id="placeOpeningBtn" class="btn btn-tool" data-tool="opening">⌗ Place Opening (Door)</button>
+                        <button id="placePhotoBtn" class="btn btn-tool" data-tool="photo">📷 Place Photo Pin</button>
                         <button id="selectModeBtn" class="btn btn-tool active" data-tool="select">↖ Select Mode</button>
                         <button id="deleteBtn" class="btn btn-danger">✕ Delete Selected</button>
                     </div>
@@ -168,6 +169,10 @@
                     <button id="zoomInBtn" class="btn btn-sm">＋ Zoom In</button>
                     <button id="zoomOutBtn" class="btn btn-sm">－ Zoom Out</button>
                     <button id="resetViewBtn" class="btn btn-sm">⤢ Reset View</button>
+                    <label class="photos-vis-toggle">
+                        <input type="checkbox" id="togglePhotosVis" checked />
+                        Show Photo Pins
+                    </label>
                     <span id="canvasInfo" class="info-text"></span>
                 </div>
                 <div id="drawingHint" class="drawing-hint" style="display:none"></div>
@@ -185,6 +190,7 @@
                         <p>Generate IMDF files compatible with Microsoft Places</p>
                     </div>
                     <button id="exportBtn" class="btn btn-success">Export IMDF Files</button>
+                    <button id="exportPhotosBtn" class="btn btn-secondary" style="width:100%;margin-top:8px;">Export Photo Sidecar (.geojson)</button>
                 </div>
 
                 <div class="panel">
@@ -210,6 +216,27 @@
                             <span>Openings:</span>
                             <span id="openingCount">0</span>
                         </div>
+                        <div class="summary-item">
+                            <span>Photos:</span>
+                            <span id="photoCount">0</span>
+                        </div>
+                    </div>
+                </div>
+
+                <div class="panel">
+                    <h2>Photos (Sidecar)</h2>
+                    <p class="hint">Linked by IMDF unit &amp; level UUIDs without altering the core 16-file IMDF export.</p>
+                    <div class="form-group">
+                        <input type="file" id="photoUploadInput" accept=".jpg,.jpeg,.png,.webp">
+                        <div class="button-group" style="margin-top:6px;">
+                            <button id="uploadPhotoBtn" type="button" class="btn btn-primary btn-sm">Upload &amp; Pin</button>
+                            <button id="importPhotosBtn" type="button" class="btn btn-secondary btn-sm">Import .geojson</button>
+                        </div>
+                        <input type="file" id="importPhotosInput" accept=".geojson,.json" hidden>
+                    </div>
+                    <div id="photoUnitFilters" class="photo-filters" role="group" aria-label="Filter photos by IMDF unit"></div>
+                    <div id="photosGalleryList" class="photos-gallery-list">
+                        <p class="hint">No photo viewpoints on this level yet.</p>
                     </div>
                 </div>
 
@@ -264,7 +291,27 @@
         </div>
     </div>
 
+    <!-- Native Lightbox Dialog for Photo Viewpoints -->
+    <dialog id="photoLightbox" class="photo-lightbox" closedby="any" aria-labelledby="photoDlgTitle">
+        <div class="photo-dlg-header">
+            <h1 id="photoDlgTitle">Photo</h1>
+            <form method="dialog">
+                <button type="submit" class="btn btn-secondary btn-sm" autofocus>Close</button>
+            </form>
+        </div>
+        <div class="photo-dlg-body">
+            <button type="button" class="photo-dlg-nav prev" id="photoDlgPrev" aria-label="Previous photo">&#8249;</button>
+            <img id="photoDlgImg" alt="" />
+            <button type="button" class="photo-dlg-nav next" id="photoDlgNext" aria-label="Next photo">&#8250;</button>
+        </div>
+        <div class="photo-dlg-footer">
+            <div id="photoDlgCaption" class="photo-dlg-caption"></div>
+            <div id="photoDlgMeta" class="photo-dlg-meta"></div>
+        </div>
+    </dialog>
+
     <script src="/js/geo.js"></script>
+    <script src="/js/photos.js"></script>
     <script src="/js/app.js"></script>
     <div id="toast-container"></div>
 </body>

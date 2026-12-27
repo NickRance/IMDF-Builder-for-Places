@@ -2,7 +2,7 @@ const express = require('express');
 const multer = require('multer');
 const path = require('path');
 const fs = require('fs').promises;
-const { randomUUID } = require('crypto');
+const { randomUUID, createHash } = require('crypto');
 const archiver = require('archiver');
 const rateLimit = require('express-rate-limit');
 const { version } = require('./package.json');
@@ -31,7 +31,7 @@ app.use(express.static('public'));
 
 // Create directories if they don't exist
 const ensureDirectories = async () => {
-  const dirs = ['uploads', 'projects'];
+  const dirs = ['uploads', path.join('uploads', 'photos'), 'projects'];
   for (const dir of dirs) {
     try {
       await fs.mkdir(dir, { recursive: true });
@@ -59,6 +59,20 @@ const upload = multer({
       cb(null, true);
     } else {
         cb(new Error('Invalid file type. Only PNG, JPEG, PDF, and SVG are allowed.'));
+    }
+  }
+});
+
+// Separate multer for room/viewpoint photos (content-hashed for deduplication)
+const photoUpload = multer({
+  storage: multer.memoryStorage(),
+  limits: { fileSize: 25 * 1024 * 1024 }, // 25MB limit
+  fileFilter: (req, file, cb) => {
+    const allowedTypes = ['image/png', 'image/jpeg', 'image/jpg', 'image/webp'];
+    if (allowedTypes.includes(file.mimetype)) {
+      cb(null, true);
+    } else {
+      cb(new Error('Invalid photo type. Only JPEG, PNG, and WebP are allowed.'));
     }
   }
 });
@@ -93,6 +107,23 @@ function getProjectFilePath(id) {
   return filepath;
 }
 
+// Companion photo sidecar path (kept separate from core IMDF to preserve
+// strict Apple Maps / Microsoft Places 16-file IMDF 1.0.0 compatibility).
+function getProjectPhotosFilePath(id) {
+  const validatedId = validateProjectId(id);
+  const filename = `${validatedId}.photos.geojson`;
+  const filepath = path.join('projects', filename);
+
+  const resolvedPath = path.resolve(filepath);
+  const projectsDir = path.resolve('projects');
+
+  if (!resolvedPath.startsWith(projectsDir)) {
+    throw new Error('Invalid project path');
+  }
+
+  return filepath;
+}
+
 // Routes
 
 // App version (single source of truth for the header credit line)
@@ -111,6 +142,40 @@ app.post('/api/upload', uploadLimiter, upload.single('floorplan'), async (req, r
       filename: req.file.filename,
       path: `/uploads/${req.file.filename}`,
       mimetype: req.file.mimetype
+    });
+  } catch (error) {
+    res.status(500).json({ error: error.message });
+  }
+});
+
+// Upload a room/viewpoint photo with SHA-256 deduplication
+app.post('/api/upload-photo', uploadLimiter, photoUpload.single('photo'), async (req, res) => {
+  try {
+    if (!req.file) {
+      return res.status(400).json({ error: 'No photo uploaded' });
+    }
+    const sha256 = createHash('sha256').update(req.file.buffer).digest('hex');
+    const extMap = { 'image/jpeg': '.jpeg', 'image/jpg': '.jpeg', 'image/png': '.png', 'image/webp': '.webp' };
+    const ext = extMap[req.file.mimetype] || '.jpeg';
+    const filename = `${sha256.slice(0, 16)}${ext}`;
+    const destPath = path.join('uploads', 'photos', filename);
+
+    let deduplicated = false;
+    try {
+      await fs.access(destPath);
+      deduplicated = true;
+    } catch {
+      await fs.writeFile(destPath, req.file.buffer);
+    }
+
+    res.json({
+      success: true,
+      filename,
+      path: `/uploads/photos/${filename}`,
+      sha256,
+      size_bytes: req.file.size,
+      media_type: req.file.mimetype,
+      deduplicated
     });
   } catch (error) {
     res.status(500).json({ error: error.message });
@@ -155,6 +220,46 @@ app.get('/api/projects/:id', projectLimiter, async (req, res) => {
       res.status(400).json({ error: 'Invalid project ID' });
     } else {
       res.status(500).json({ error: 'Error loading project' });
+    }
+  }
+});
+
+// Load companion photo sidecar GeoJSON for a project
+app.get('/api/projects/:id/photos', projectLimiter, async (req, res) => {
+  try {
+    const filepath = getProjectPhotosFilePath(req.params.id);
+    const data = await fs.readFile(filepath, 'utf-8');
+    res.json(JSON.parse(data));
+  } catch (error) {
+    if (error.code === 'ENOENT') {
+      return res.json({
+        type: 'FeatureCollection',
+        imdf_sidecar_version: '1.0.0',
+        features: []
+      });
+    } else if (error.message === 'Invalid project ID format' || error.message === 'Invalid project path' || error.message === 'Invalid project ID length') {
+      res.status(400).json({ error: 'Invalid project ID' });
+    } else {
+      res.status(500).json({ error: 'Error loading photo sidecar' });
+    }
+  }
+});
+
+// Save companion photo sidecar GeoJSON for a project
+app.post('/api/projects/:id/photos', projectLimiter, async (req, res) => {
+  try {
+    const filepath = getProjectPhotosFilePath(req.params.id);
+    const sidecar = req.body;
+    if (!sidecar || sidecar.type !== 'FeatureCollection' || !Array.isArray(sidecar.features)) {
+      return res.status(400).json({ error: 'Expected a GeoJSON FeatureCollection' });
+    }
+    await fs.writeFile(filepath, JSON.stringify(sidecar, null, 2) + '\n');
+    res.json({ success: true, count: sidecar.features.length });
+  } catch (error) {
+    if (error.message === 'Invalid project ID format' || error.message === 'Invalid project path' || error.message === 'Invalid project ID length') {
+      res.status(400).json({ error: 'Invalid project ID' });
+    } else {
+      res.status(500).json({ error: 'Error saving photo sidecar' });
     }
   }
 });
